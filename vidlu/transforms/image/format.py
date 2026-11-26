@@ -1,3 +1,9 @@
+"""Conversions of images between PIL, NumPy and Torch, and between the HWC and CHW layouts.
+
+NumPy and Torch images are HWC, and conversions keep their values and dtype, e.g. uint8 with
+values from 0 to 255 for 'RGB'. `pil_to_torch` gives (H, W) for the PIL modes '1', 'I;16' and 'I'.
+"""
+
 from dataclasses import dataclass
 
 import PIL.Image as pimg
@@ -28,7 +34,7 @@ def pil_to_torch(img):
     Taken from `torchvision.transforms` and modified.
 
     Args:
-        img (PIL Image or numpy.ndarray): Image to be converted to tensor.
+        img (PIL Image): Image to be converted to tensor.
 
     Returns:
         Tensor: HWC image with values from 0 to 255.
@@ -113,7 +119,7 @@ def numpy_to_pil(npimg, mode=None):
     Taken from `torchvision.transforms` and modified.
 
     Args:
-        npimg (torch.Tensor or numpy.ndarray): Image to be converted to PIL Image.
+        npimg (numpy.ndarray): HWC image to be converted to PIL Image.
         mode (`PIL.Image mode`_): color space and pixel depth of input data (optional).
 
     .. _PIL.Image mode: http://pillow.readthedocs.io/en/3.4.x/handbook/concepts.html#modes
@@ -173,7 +179,7 @@ def torch_to_pil(timg, mode=None):
     Taken from `torchvision.transforms` and modified.
 
     Args:
-        timg (torch.Tensor or numpy.ndarray): Image to be converted to PIL Image.
+        timg (torch.Tensor): HWC image to be converted to PIL Image.
         mode (`PIL.Image mode`_): color space and pixel depth of input data (optional).
 
     .. _PIL.Image mode: http://pillow.readthedocs.io/en/3.4.x/handbook/concepts.html#modes
