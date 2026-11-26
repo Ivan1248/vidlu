@@ -686,6 +686,14 @@ def load_parameters(model, params_str, params_dir):
         module.load_state_dict(parameters, strict=False)
 
 
+def make_factory_namespace(training_args: TrainingExperimentFactoryArgs, dirs) -> dict:
+    """The namespace that the factory strings of `training_args` are evaluated in, without the
+    experiment that `TrainingExperiment.from_args` adds."""
+    namespace = factories.make_namespace(training_args.imports, training_args.pre)
+    namespace.update(dirs=dirs)
+    return namespace
+
+
 def _check_dirs(dirs):
     for name in ['datasets', 'cache', 'saved_states', 'pretrained']:
         dirs_ = getattr(dirs, name)
@@ -770,9 +778,8 @@ class TrainingExperiment:
         logger = Logger(emit=tqdm.write)
         a = training_args
 
-        factory_namespace = factories.make_namespace(training_args.imports, training_args.pre)
-        experiment = Namespace()
-        factory_namespace.update(dirs=dirs, experiment=experiment)
+        factory_namespace = make_factory_namespace(a, dirs)
+        factory_namespace["experiment"] = experiment = Namespace()
 
         with indent_print("\nSetting device and setting up distributed training..."):
             device, distributed = get_device_and_distributed_flag(a.device, a.distributed)
