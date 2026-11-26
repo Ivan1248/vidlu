@@ -102,17 +102,26 @@ ModeArg = T.Literal["restart", "resume", "resume_or_start", "start"]
 WhichCheckpointArg = T.Literal["best", "last"]
 
 
+def _get_checkpoint_index_str(checkpoint_name: str) -> str:
+    return checkpoint_name.split("_")[0]
+
+
+def get_checkpoint_index(checkpoint_name: str) -> int:
+    """The index of a checkpoint from the name of its directory, `{index}{name_suffix}`."""
+    return int(_get_checkpoint_index_str(checkpoint_name))
+
+
 def get_checkpoint_dirs(experiment_dir) -> list[Path]:
     """Checkpoint directories of an experiment, ordered by increasing index.
 
-    A checkpoint directory is named `{index}{name_suffix}`, where `index` is an integer. 
+    A checkpoint directory is named `{index}{name_suffix}`, where `index` is an integer.
     """
     experiment_dir = Path(experiment_dir)
     if not experiment_dir.exists():
         return []
     dirs = [p for p in experiment_dir.iterdir()
-            if not p.is_file() and p.name.split("_")[0].isdigit()]
-    return sorted(dirs, key=lambda p: int(p.name.split("_")[0]))
+            if not p.is_file() and _get_checkpoint_index_str(p.name).isdigit()]
+    return sorted(dirs, key=lambda p: get_checkpoint_index(p.name))
 
 
 def find_checkpoint_dir(experiment_dir, which: WhichCheckpointArg = "best") -> Path:
