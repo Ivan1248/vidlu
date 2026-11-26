@@ -248,11 +248,17 @@ class Evaluator:
         def evaluation(engine, batch):
             return self._run_step(self.eval_step, batch, synchronize=self.eval_sync)
 
+        def reset_metrics(state: IterState):
+            return self._reset_metrics(getattr(state, 'split_name', None))
+
         self.evaluation = EpochLoop(evaluation)
-        self.evaluation.started.add_handler(
-            lambda s: self._reset_metrics(getattr(s, 'split_name', None)))
-        self.evaluation.epoch_completed.add_handler(lambda _: put_metrics_into_state())
+        self.evaluation.started.add_handler(reset_metrics)
         self.evaluation.iter_completed.add_handler(self._update_metrics)
+        self.evaluation.epoch_completed.add_handler(lambda _: put_metrics_into_state())
+        # Also reset after the evaluation, so that training, which can share the metric objects,
+        # does not add to the evaluation's counts. On `completed`, because some `epoch_completed`
+        # handlers read the metric objects. The computed values remain in `state.metrics`.
+        self.evaluation.completed.add_handler(reset_metrics)
 
     def get_metrics(self, split_name=None):
         """The metric objects active for `split_name`: `self.metrics` if it is a list,

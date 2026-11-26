@@ -283,7 +283,7 @@ class ProgressMonitor(TrainingCallback):
     def on_evaluation_epoch_completed(self, state: IterState):
         self.eval_time = self.sw_eval.time
         split_name = getattr(state, 'split_name', None)
-        metrics = self.trainer.get_metric_values(split_name, reset=True)
+        metrics = state.metrics
         report_metrics(state, is_training=False, metrics=metrics,
                        epoch=self.trainer.training.state.epoch, epoch_count=self.epoch_count,
                        split_name=split_name, line_width=self.line_width,
