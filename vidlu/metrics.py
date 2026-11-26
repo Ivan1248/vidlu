@@ -520,9 +520,9 @@ class ProbabilisticClassificationMetrics(AccumulatingMetric):
 
 # Multi-attribute classification ###################################################################
 
-#: What the outputs handed to a probabilistic metric are: 'logits' (log-softmax is applied),
-#: 'probs' (probabilities; the log is taken) or 'hard' (one-hot pseudo-logits, e.g. parsed from
-#: generated text, for which probabilistic metrics are meaningless and therefore refused).
+#: What the outputs handed to a metric of predicted class distributions are: 'logits',
+#: 'probs' (probabilities) or 'hard' (one-hot pseudo-logits, e.g. parsed from generated text,
+#: for which metrics of predicted distributions are meaningless and therefore refused).
 OutputKind = T.Literal["logits", "probs", "hard"]
 
 
@@ -568,15 +568,31 @@ def parse_metric_name(name: str, known_base_metrics) -> ParsedMetricName:
     return ParsedMetricName(is_averaged=averaged, name=clean, base=base, min_support=min_support)
 
 
+class DistributionMetricKind(T.NamedTuple):
+    """A kind of per-attribute metric of predicted class distributions, of which
+    `MultiAttributeClassificationMetrics` creates one metric per attribute.
+
+    Attributes:
+        base_names: The base metric names (see `parse_metric_name`) that the metric computes.
+        metric_f: Creates the metric of one attribute from the keyword arguments `class_count`,
+            `output_kind` ('logits' or 'probs') and `metrics` (the names to compute). The metric
+            reads `target` ((N,) class indices, -1 for a missing label) and `out` ((N, C)) of
+            the iteration result, and its `compute` takes the names to compute as `metrics`.
+    """
+    base_names: frozenset[str]
+    metric_f: T.Callable[..., AccumulatingMetric]
+
+
 class MultiAttributeClassificationMetrics(AccumulatingMetric):
     """Classification metrics for several categorical attributes of one input.
 
     Each attribute (a categorical property of the entity the input depicts, e.g. the number
     of lanes and the speed limit of a road segment) has its own class set, its own (B, C_i)
     outputs and its own column in the (B, A) integer targets, where -1 marks a missing
-    label. Per attribute, a `ClassificationMetrics` accumulates the confusion matrix and,
-    when a probabilistic metric is requested, a `ProbabilisticClassificationMetrics`
-    accumulates the proper scoring rules.
+    label. Per attribute, a `ClassificationMetrics` accumulates the confusion matrix, and a
+    metric of each `DistributionMetricKind` with a requested metric accumulates what that
+    kind needs: a `ProbabilisticClassificationMetrics` for the proper scoring rules, and the
+    metrics of `extra_distribution_metric_kinds`.
 
     Metric names follow `parse_metric_name`:
         - `{X}`: a dict mapping each attribute key to its value of `X`.
@@ -593,27 +609,40 @@ class MultiAttributeClassificationMetrics(AccumulatingMetric):
             of the per-attribute result dicts) to its `AttributeSpec` (or `(index,
             class_count)` pair).
         metrics: The names of metrics to compute; each is its own key in the result dict.
-        output_kind: What `get_outputs` returns; see `OutputKind`. A probabilistic metric with
-            'hard' outputs raises.
+        output_kind: What `get_outputs` returns (see `OutputKind`). A metric of predicted class
+            distributions with 'hard' outputs raises.
         get_target: Extracts the (B, A) targets from the iteration result.
         get_outputs: Extracts the sequence of (B, C_i) outputs from the iteration result, or
             None when the step produced no outputs (the update is then skipped). For a
             (B, A, C) tensor use `lambda r: r.out.unbind(1)`.
         ignore_missing_classes: Passed to `ClassificationMetrics`.
+        extra_distribution_metric_kinds: Kinds of metrics of predicted class distributions
+            beside the proper scoring rules. Their base names can be requested like the other
+            ones, also averaged over attributes.
+
+    Raises:
+        ValueError: If there is no attribute, a metric name is not known, a metric of predicted
+            class distributions is requested for 'hard' outputs, or a base name of an extra
+            kind is already known.
     """
 
     #: Base names `ClassificationMetrics` provides.
     CONFUSION_MATRIX_METRICS = frozenset(
         {"A", "mP", "mR", "mF1", "mIoU", "P", "R", "F1", "IoU", "n", "MCC", "kappa"})
-    #: Base names that need predicted class distributions (`ProbabilisticClassificationMetrics`).
-    PROBABILISTIC_METRICS = frozenset({"NLL", "Brier", "cNLL", "cBrier", "mNLL", "mBrier"})
-    KNOWN_BASE_METRICS = CONFUSION_MATRIX_METRICS | PROBABILISTIC_METRICS | SUPPORT_ONLY_METRICS
+    #: The proper scoring rules.
+    PROBABILISTIC_METRIC_KIND = DistributionMetricKind(
+        frozenset({"NLL", "Brier", "cNLL", "cBrier", "mNLL", "mBrier"}),
+        ProbabilisticClassificationMetrics)
+    #: The base names that are known without `extra_distribution_metric_kinds`.
+    KNOWN_BASE_METRICS = (CONFUSION_MATRIX_METRICS | PROBABILISTIC_METRIC_KIND.base_names
+                          | SUPPORT_ONLY_METRICS)
 
     def __init__(self, attributes: T.Mapping[T.Hashable, AttributeSpec | tuple[int, int]],
                  metrics: T.Sequence[str],
                  output_kind: OutputKind = "logits",
                  get_target=lambda r: r.target, get_outputs=lambda r: r.out,
-                 ignore_missing_classes: bool = False):
+                 ignore_missing_classes: bool = False,
+                 extra_distribution_metric_kinds: T.Sequence[DistributionMetricKind] = ()):
         self.attributes = {k: s if isinstance(s, AttributeSpec) else AttributeSpec(*s)
                            for k, s in dict(attributes).items()}
         if not self.attributes:
@@ -622,41 +651,54 @@ class MultiAttributeClassificationMetrics(AccumulatingMetric):
         self.output_kind = output_kind
         self.get_target = get_target
         self.get_outputs = get_outputs
+        self.distribution_metric_kinds = (self.PROBABILISTIC_METRIC_KIND,
+                                          *extra_distribution_metric_kinds)
+        self._known_base_metrics = self.KNOWN_BASE_METRICS
+        for kind in extra_distribution_metric_kinds:
+            if already_known_names := sorted(kind.base_names & self._known_base_metrics):
+                raise ValueError(f"The base names {already_known_names} of an extra distribution"
+                                 f" metric kind are already known.")
+            self._known_base_metrics |= kind.base_names
         self._parsed = self._parse(metrics)
-        cm_names, prob_names = self._child_metric_names(self._parsed.values())
-        if prob_names and output_kind == "hard":
+        cm_names, kind_to_names = self._group_names_by_child(self._parsed.values())
+        if kind_to_names and output_kind == "hard":
             raise ValueError(
-                f"Metrics {list(prob_names)} need predicted class distributions, but"
-                f" output_kind='hard' says the outputs are one-hot. Either drop them or"
-                f" evaluate a model that outputs logits or probabilities.")
+                f"Metrics {sorted(sum(kind_to_names.values(), ()))} need predicted class"
+                f" distributions, but output_kind='hard' says the outputs are one-hot. Either"
+                f" drop them or evaluate a model that outputs logits or probabilities.")
         # The children read `target` and `out` of the per-attribute slice built in `update`.
         self.attr_to_cm_metrics = {
             a: ClassificationMetrics(class_count=spec.class_count, metrics=cm_names,
                                      ignore_missing_classes=ignore_missing_classes)
             for a, spec in self.attributes.items()}
-        # Probabilistic children exist only when a requested metric needs them.
-        self.attr_to_prob_metrics = {
-            a: ProbabilisticClassificationMetrics(class_count=spec.class_count,
-                                                  output_kind=output_kind, metrics=prob_names)
-            for a, spec in self.attributes.items()} if prob_names else {}
+        # Only the kinds that a requested metric needs have children.
+        self.kind_to_attr_to_metrics = {
+            kind: {a: kind.metric_f(class_count=spec.class_count, output_kind=output_kind,
+                                    metrics=names)
+                   for a, spec in self.attributes.items()}
+            for kind, names in kind_to_names.items()}
 
-    @classmethod
-    def _parse(cls, metrics: T.Sequence[str]) -> dict[str, ParsedMetricName]:
+    def _parse(self, metrics: T.Sequence[str]) -> dict[str, ParsedMetricName]:
         """Metric name -> parsed name."""
-        return {name: parse_metric_name(name, cls.KNOWN_BASE_METRICS) for name in metrics}
+        return {name: parse_metric_name(name, self._known_base_metrics) for name in metrics}
 
-    @classmethod
-    def _child_metric_names(cls, parsed: T.Iterable[ParsedMetricName]) -> tuple[tuple, tuple]:
-        """The per-attribute names each kind of child has to compute; `nc` is confusion-matrix."""
-        cm_names, prob_names = set(), set()
+    def _group_names_by_child(
+        self, parsed: T.Iterable[ParsedMetricName],
+    ) -> tuple[tuple[str, ...], dict[DistributionMetricKind, tuple[str, ...]]]:
+        """The per-attribute names that the confusion-matrix children (also `nc`) and the
+        children of each distribution metric kind with such a name have to compute."""
+        cm_names, kind_to_names = set(), {}
         for p in parsed:
-            (prob_names if p.base in cls.PROBABILISTIC_METRICS else cm_names).add(p.name)
-        return tuple(sorted(cm_names)), tuple(sorted(prob_names))
+            kind = next((k for k in self.distribution_metric_kinds if p.base in k.base_names),
+                        None)
+            (cm_names if kind is None else kind_to_names.setdefault(kind, set())).add(p.name)
+        return (tuple(sorted(cm_names)),
+                {kind: tuple(sorted(names)) for kind, names in kind_to_names.items()})
 
     def _children(self, attr):
         yield self.attr_to_cm_metrics[attr]
-        if attr in self.attr_to_prob_metrics:
-            yield self.attr_to_prob_metrics[attr]
+        for attr_to_metrics in self.kind_to_attr_to_metrics.values():
+            yield attr_to_metrics[attr]
 
     def reset(self):
         for a in self.attributes:
@@ -691,15 +733,18 @@ class MultiAttributeClassificationMetrics(AccumulatingMetric):
             averaged metric (`a{X}`), else a dict mapping each attribute key to its value.
         """
         parsed = self._parsed if metrics is None else self._parse(metrics)
-        cm_names, prob_names = self._child_metric_names(parsed.values())
-        if prob_names and not self.attr_to_prob_metrics:
-            raise ValueError(f"Metrics {list(prob_names)} need predicted class distributions,"
-                             f" but none was requested at construction, so none was accumulated.")
+        cm_names, kind_to_names = self._group_names_by_child(parsed.values())
+        if unaccumulated_names := sorted(
+                name for kind, names in kind_to_names.items()
+                if kind not in self.kind_to_attr_to_metrics for name in names):
+            raise ValueError(f"Metrics {unaccumulated_names} need predicted class distributions,"
+                             f" which were not accumulated, because no metric of their kind"
+                             f" was requested at construction.")
         attr_results = {}
         for a in self.attributes:
             attr_results[a] = self.attr_to_cm_metrics[a].compute(metrics=cm_names)
-            if prob_names:
-                attr_results[a].update(self.attr_to_prob_metrics[a].compute(metrics=prob_names))
+            for kind, names in kind_to_names.items():
+                attr_results[a].update(self.kind_to_attr_to_metrics[kind][a].compute(metrics=names))
 
         results = {}
         for key, p in parsed.items():

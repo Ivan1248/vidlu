@@ -1,5 +1,6 @@
 """Tests for `MultiAttributeClassificationMetrics` through `update`: attribute addressing,
-`output_kind`, the probabilistic children and attribute averaging.
+`output_kind`, the probabilistic children, attribute averaging and extra kinds of metrics of
+predicted distributions.
 
 Synthetic logits and targets only: no model, no GPU.
 """
@@ -10,7 +11,12 @@ import numpy as np
 import pytest
 import torch
 
-from vidlu.metrics import AttributeSpec, MultiAttributeClassificationMetrics
+from vidlu.metrics import (
+    AccumulatingMetric,
+    AttributeSpec,
+    DistributionMetricKind,
+    MultiAttributeClassificationMetrics,
+)
 from vidlu.utils.collections import NameDict
 
 CLASS_COUNTS = {"a": 3, "b": 2}
@@ -101,20 +107,24 @@ def test_hard_outputs_refuse_probabilistic_metrics_and_accept_the_rest():
     with pytest.raises(ValueError, match="output_kind='hard'"):
         make_metrics(("aNLL",), output_kind="hard")
     m = make_metrics(("amF1", "aMCC", "MCC"), output_kind="hard")
-    assert m.attr_to_prob_metrics == {}
+    assert m.kind_to_attr_to_metrics == {}
     m.update(random_batch())
     assert set(m.compute()) == {"amF1", "aMCC", "MCC"}
 
 
 def test_probabilistic_children_exist_only_when_needed():
-    assert make_metrics(("amF1",)).attr_to_prob_metrics == {}
-    assert set(make_metrics(("amF1", "aBrier")).attr_to_prob_metrics) == set(CLASS_COUNTS)
+    assert make_metrics(("amF1",)).kind_to_attr_to_metrics == {}
+    kind_to_attr_to_metrics = make_metrics(("amF1", "aBrier")).kind_to_attr_to_metrics
+    assert list(kind_to_attr_to_metrics) == [
+        MultiAttributeClassificationMetrics.PROBABILISTIC_METRIC_KIND]
+    assert all(set(attr_to_metrics) == set(CLASS_COUNTS)
+               for attr_to_metrics in kind_to_attr_to_metrics.values())
 
 
 def test_computing_an_unaccumulated_probabilistic_metric_raises():
     m = make_metrics(("amF1",))
     m.update(random_batch())
-    with pytest.raises(ValueError, match="none was accumulated"):
+    with pytest.raises(ValueError, match="were not accumulated"):
         m.compute(metrics=("aNLL",))
 
 
@@ -194,4 +204,66 @@ def test_reset_clears_every_child():
     m.update(random_batch())
     m.reset()
     assert all(v == 0 for v in m.compute()["n"].values())
-    assert all(p.count.sum() == 0 for p in m.attr_to_prob_metrics.values())
+    assert all(p.count.sum() == 0 for attr_to_metrics in m.kind_to_attr_to_metrics.values()
+               for p in attr_to_metrics.values())
+
+
+# Extra kinds of metrics of predicted distributions ###############################
+
+class MeanConfidence(AccumulatingMetric):
+    """The mean of the highest predicted probability of logits, under any requested name."""
+
+    def __init__(self, class_count, output_kind, metrics):
+        self.class_count, self.output_kind, self.metrics = class_count, output_kind, metrics
+        self.reset()
+
+    def reset(self):
+        self.confidences = []
+
+    def update(self, iter_result):
+        probs = iter_result.out[iter_result.target != -1].softmax(1)
+        self.confidences += probs.max(1).values.tolist()
+
+    def compute(self, metrics=None):
+        return {name: float(np.mean(self.confidences))
+                for name in (self.metrics if metrics is None else metrics)}
+
+
+CONFIDENCE_KIND = DistributionMetricKind(frozenset({"conf"}), MeanConfidence)
+
+
+def test_metrics_of_an_extra_kind_are_computed_per_attribute_and_averaged():
+    batch = random_batch()
+    target = batch.target.clone()
+    target[::2, 0] = -1
+    m = make_metrics(("aconf", "conf", "aNLL"), extra_distribution_metric_kinds=(CONFIDENCE_KIND,))
+    m.update(NameDict(out=batch.out, target=target))
+    r = m.compute()
+    expected = {"a": batch.out[0][1::2].softmax(1).max(1).values.mean().item(),
+                "b": batch.out[1].softmax(1).max(1).values.mean().item()}
+    assert r["conf"] == pytest.approx(expected)
+    assert r["aconf"] == pytest.approx(np.mean(list(expected.values())))
+    children = m.kind_to_attr_to_metrics[CONFIDENCE_KIND]
+    assert {a: (c.class_count, c.output_kind, c.metrics) for a, c in children.items()} == {
+        a: (class_count, "logits", ("conf",)) for a, class_count in CLASS_COUNTS.items()}
+    m.reset()
+    assert all(c.confidences == [] for c in children.values())
+
+
+def test_an_extra_kind_has_children_only_when_needed_and_refuses_hard_outputs():
+    m = make_metrics(("amF1", "aNLL"), extra_distribution_metric_kinds=(CONFIDENCE_KIND,))
+    assert CONFIDENCE_KIND not in m.kind_to_attr_to_metrics
+    m.update(random_batch())
+    with pytest.raises(ValueError, match=r"\['conf'\].*were not accumulated"):
+        m.compute(metrics=("aconf", "aNLL"))
+    with pytest.raises(ValueError, match="output_kind='hard'"):
+        make_metrics(("aconf",), output_kind="hard",
+                     extra_distribution_metric_kinds=(CONFIDENCE_KIND,))
+    with pytest.raises(ValueError, match="Unknown metric 'aconf'"):
+        make_metrics(("aconf",))
+
+
+def test_an_extra_kind_with_a_known_base_name_raises():
+    kind = DistributionMetricKind(frozenset({"conf", "NLL"}), MeanConfidence)
+    with pytest.raises(ValueError, match=r"\['NLL'\].*already known"):
+        make_metrics(("amF1",), extra_distribution_metric_kinds=(kind,))
