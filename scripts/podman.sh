@@ -123,11 +123,13 @@ fi
 # W&B: mount ~/.netrc so a `wandb login` (on the host or in an earlier container) persists,
 # and forward any WANDB_* variables exported in the calling shell for one-off overrides.
 # The files are touched first so that podman does not create directories in their place.
+# Only the names are passed (`-e NAME` takes the value from the environment), so that the
+# xtrace output below and the container's recorded command do not contain the API key.
 netrc_file="$(echo ~/.netrc)"
 touch "$netrc_file"
 wandb_args=(-v "$netrc_file:$netrc_file")
 for var in WANDB_API_KEY WANDB_PROJECT WANDB_ENTITY WANDB_MODE; do
-  if [ -n "${!var:-}" ]; then wandb_args+=(-e "$var=${!var}"); fi
+  if [ -n "${!var:-}" ]; then wandb_args+=(-e "$var"); fi
 done
 
 # Bash history, persisted across container runs.
