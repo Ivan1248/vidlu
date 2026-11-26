@@ -2,11 +2,9 @@ import argparse
 import contextlib as ctx
 import dataclasses as dc
 import os
-import random
 import shlex
 import subprocess
 import sys
-import time
 import traceback
 import warnings
 from datetime import datetime, timedelta
@@ -15,7 +13,6 @@ from pathlib import Path
 # noinspection PyUnresolvedReferences
 import _context  # vidlu, dirs  # noqa: F401
 import dirs
-import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -27,6 +24,8 @@ from vidlu.experiments import (
     TrainingExperiment,
     TrainingExperimentFactoryArgs,
     get_experiment_command,
+    get_rng_seed,
+    seed_rngs,
 )
 from vidlu.training import get_training_data
 from vidlu.training.checkpoint_manager import find_checkpoint_dir
@@ -144,7 +143,7 @@ def train(args):
         is_resuming = args.resume not in (None, "restart")
         (print if is_resuming else exp.logger.log)(
             "Resume command:\n\x1b[0;30;42m" + get_experiment_command(args) + "\x1b[0m")
-        (print if is_resuming else exp.logger.log)(f"RNG seed: {args.seed}")
+        (print if is_resuming else exp.logger.log)(f"RNG seed: {get_rng_seed(args.seed)}")
 
         with get_profiler() if args.profile else ctx.suppress() as prof:
             if not args.no_init_eval:
@@ -185,7 +184,7 @@ def train(args):
             print(prof.key_averages().table(sort_by="self_cuda_time_total"))
 
         exp.cpman.remove_old_checkpoints()
-        print(f"\nRNG seed: {args.seed}")
+        print(f"\nRNG seed: {get_rng_seed(args.seed)}")
         print(f'State saved in\n{exp.cpman.last_checkpoint_path}')
 
         if dirs.cache is not None:
@@ -275,8 +274,8 @@ def add_standard_arguments(parser, func):
     parser.add_argument("--distributed", help="", action='store_true')
     # experiment result saving, state checkpoints
     parser.add_argument("-e", "--experiment_suffix", type=str, default=None,
-                        help="Experiment ID suffix. Required for running multiple experiments"
-                             + " with the same configuration.")
+                        help="Experiment ID suffix, which must not contain '@'. Separates runs"
+                             + " of the same configuration and seed.")
     parser.add_argument("--remote", type=str, default=None,
                         help="Network identifier of another computer to resume experiments from.")
     parser.add_argument("-r", "--resume", action='store', nargs="?",
@@ -294,7 +293,10 @@ def add_standard_arguments(parser, func):
     parser.add_argument("--quick_eval_count", type=int, default=100,
                         help="Number of quick evaluations (on val_quick) per training run.")
     parser.add_argument("-s", "--seed", type=int, default=None,
-                        help="RNG seed. Default: int(time()) %% 100.")
+                        help="Training seed, which is part of the experiment ID as"
+                             + " '<experiment_suffix>@<seed>', so `test` needs the seed of the"
+                             + " training run. Without it, the experiment ID has no seed and the"
+                             + " RNGs are seeded with 0.")
     parser.add_argument("--deterministic", action='store_true',
                         help="Usage of deterministic operations.")
     parser.add_argument("--factory_version", type=int, default=2)
@@ -350,12 +352,7 @@ if __name__ == "__main__":
         # torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True)
 
-    # https://discuss.pytorch.org/t/difference-between-torch-manual-seed-and-torch-cuda-manual-seed/13848/7
-    seed = (0 if args.deterministic else int(time.time()) % 100) if args.seed is None else args.seed
-    os.environ['PYTHONHASHSEED'] = str(seed)
-    for rseed in [torch.manual_seed, np.random.seed, random.seed]:
-        rseed(seed)
-    args.seed = seed
+    seed_rngs(args.seed)
 
     if args.debug:
         print("Debug: Autograd anomaly detection on.")

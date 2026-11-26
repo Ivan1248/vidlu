@@ -1,4 +1,7 @@
+import hashlib
+import json
 import os
+import random
 import re
 import time
 import typing as T
@@ -64,6 +67,7 @@ class TrainingExperimentFactoryArgs:
     factory_version: int
     distributed: bool | None
     main_metrics: str = ""
+    seed: int | None = None  # the training seed, part of the experiment ID if not None
 
 
 # Component factories (or factory wrappers) ########################################################
@@ -548,28 +552,74 @@ def get_experiment_command(training_args, prefix="run.py train "):
             + f' --metrics "{a.metrics}"'
             + (f' --main_metrics "{a.main_metrics}"' if a.main_metrics else '')
             + (f' --tracker {a.tracker}' if a.tracker else '')
-            + f' -e {a.experiment_suffix or "_"}'
+            + f' -e {a.experiment_suffix or NO_EXPERIMENT_SUFFIX}'
+            + ('' if a.seed is None else f' -s {a.seed}')
             + (' -r best' if a.resume == "best" else ' -r'))
+
+
+def get_training_config(training_args) -> dict[str, str]:
+    """The arguments that define the training configuration: the experiment ID parts without the
+    run part (see `get_run_id`), which separates runs of the same configuration."""
+    a = training_args
+    return dict(data=a.data, input_adapter=a.input_adapter, model=a.model, trainer=a.trainer,
+                params=a.params or "")
+
+
+def get_rng_seed(seed: int | None) -> int:
+    """The seed of the RNGs: the training seed, or 0 without one.
+
+    The training seed stays None without one, since it is part of the experiment ID (see
+    `get_run_id`).
+    """
+    return 0 if seed is None else seed
+
+
+def seed_rngs(seed: int | None) -> None:
+    """Seeds the RNGs of Python, NumPy and PyTorch with `get_rng_seed(seed)`, the state that an
+    experiment with the training seed `seed` is created from."""
+    # https://discuss.pytorch.org/t/difference-between-torch-manual-seed-and-torch-cuda-manual-seed/13848/7
+    rng_seed = get_rng_seed(seed)
+    os.environ['PYTHONHASHSEED'] = str(rng_seed)
+    for seed_rng in [torch.manual_seed, np.random.seed, random.seed]:
+        seed_rng(rng_seed)
+
+
+RUN_ID_SEED_SEPARATOR = "@"
+NO_EXPERIMENT_SUFFIX = "_"  # the suffix in the experiment ID and command if there is none
+
+
+def get_run_id(experiment_suffix: str | None, seed: int | None) -> str:
+    """The last experiment ID part: `<suffix>@<seed>`, or `<suffix>` without a seed, with
+    `NO_EXPERIMENT_SUFFIX` for no suffix.
+
+    Raises:
+        ValueError: If `experiment_suffix` contains `RUN_ID_SEED_SEPARATOR`, which would make the
+            run ID ambiguous.
+    """
+    suffix = experiment_suffix or NO_EXPERIMENT_SUFFIX
+    if RUN_ID_SEED_SEPARATOR in suffix:
+        raise ValueError(f"The experiment suffix {suffix!r} must not contain"
+                         f" {RUN_ID_SEED_SEPARATOR!r}, which separates it from the seed.")
+    return suffix if seed is None else f"{suffix}{RUN_ID_SEED_SEPARATOR}{seed}"
 
 
 def get_experiment_id_parts(training_args):
     a = training_args
-    return [a.data, a.input_adapter, a.model, a.trainer, a.params or "", a.experiment_suffix or "_"]
+    return [*get_training_config(a).values(), get_run_id(a.experiment_suffix, a.seed)]
 
 
-def get_method_string(training_args, include_model=False, include_input_adapter=False,
-                      include_data=False, include_metrics=False):
+def get_method_string(training_args) -> str:
+    """`<trainer>_<model>_<hash>`, where `<hash>` consists of the first 8 hexadecimal characters
+    of the SHA-256 of the training configuration (`get_training_config`).
+
+    The string differs between training configurations and does not depend on evaluation
+    arguments, e.g. `metrics` or `device`. It does not depend on the experiment suffix and the
+    seed either, so the runs of a configuration have the same method string.
+    """
     a = training_args
-    parts = [a.trainer]
-    if include_model:
-        parts.append(a.model)
-    if include_input_adapter:
-        parts.append(a.input_adapter)
-    if include_data:
-        parts.append(a.data)
-    if include_metrics:
-        parts.append(a.metrics)
-    return "_".join(parts)
+    config_values = list(get_training_config(a).values())
+    config_hash = hashlib.sha256(json.dumps(config_values).encode()).hexdigest()
+    return f"{a.trainer}_{a.model}_{config_hash[:8]}"
 
 
 def get_experiment_path(training_args):
