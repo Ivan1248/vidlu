@@ -12,6 +12,7 @@ See [docs/conventions.md](docs/conventions.md) for code style and other conventi
 
 - Make sure that you understand the purpose of what you are doing. It is important for catching misunderstandings and my mistakes.
 - if you can't find or don't know something, don't assume. Ask me to clarify.
+- Once done with implementing all tasks and tests, clear the Python cache and ad-hoc virtual environments.
 
 ## Hypothesis testing / experiments
 
