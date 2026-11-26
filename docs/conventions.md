@@ -19,7 +19,9 @@ See [`../AGENTS.md`](../AGENTS.md) for broader coding guidelines that apply acro
 
 Names used outside a small local scope should be specific: `compute_confusion_matrix`, not `compute_cm`.
 
-Boolean attributes and stored state should read as an affirmative statement (`self.is_running`, `target_is_set`), not a bare adjective or a question. This applies to stored state read elsewhere as a proposition; it doesn't override the established PyTorch/sklearn-style constructor-kwarg convention already used throughout the codebase (`bias=False`, `pretrained=True`, `attention=False`), which stays as-is.
+A boolean that describes a state should read as an affirmative statement, not a bare adjective or a question. An attribute completes the sentence begun by its owner (`self.is_running`), so its name does not repeat the owner. A variable has no owner, so its name starts with its own subject (`target_is_set`).
+
+A boolean argument that tells a function what to do is named as a command (`normalize=False`) and passed by keyword, so that call sites name each flag. The PyTorch/sklearn-style constructor arguments used throughout the codebase (`bias=False`, `pretrained=True`, `attention=False`) keep their established form.
 
 Name an identifier after the quantity it represents, not the symbol used for it in a formula: `learning_rate` over `alpha`, `std_dev` over `sigma`. Exceptions: conventional symbols (`x`, `y`) and short loop indices.
 
@@ -28,7 +30,7 @@ Reserve `eps` / `EPS` for a numerical tolerance that absorbs floating-point erro
 ### 1.2 Function naming by role
 
 Use an **imperative verb phrase**, with exceptions: 
-- **Predicates** should be phrased as affirmative statements, with the same subject rule as boolean properties ([§ Values](#values)): `is_running()`, `contains()`, `intersects()`. (`polygon.contains(point)` reads "polygon contains point".)
+- **Predicates** should be phrased as affirmative statements, with the same subject rule as boolean attributes ([§ 1.1](#11-general-pep-8)): `is_running()`, `contains()`, `intersects()`. (`polygon.contains(point)` reads "polygon contains point".)
 - If there is a **standard noun term** for a function, it is acceptable: `exp`, `argmax`, `fft`.
 - **Conversions** with `to` or `from` as the prefix or infix can be named without a verb: `direction_to_heading`.
 - **Factories and constructors** can be named after what they produce.
