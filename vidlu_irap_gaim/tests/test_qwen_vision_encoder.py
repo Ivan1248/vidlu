@@ -1,13 +1,12 @@
 """Tests for the Qwen3-VL vision-tower backbone.
 
-Lightweight tests (vision-tower resolution + PIL conversion) always run. The
+Lightweight tests (vision-tower resolution) always run. The
 integration test that loads ``Qwen/Qwen3-VL-8B-Instruct`` runs only when
 ``IRAP_RUN_HEAVY_TESTS`` is set (needs the 8B weights, ``peft``, GPU).
 """
 
 import os
 
-import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -15,28 +14,9 @@ from torch import nn
 from vidlu_irap_gaim.models.encoders.qwen_vision import (
     Qwen3VLVisionEncoder,
     _resolve_vision_tower,
-    _to_pil_uint8,
 )
 
 HEAVY = os.environ.get("IRAP_RUN_HEAVY_TESTS")
-
-
-def test_to_pil_uint8_roundtrip():
-    frame = torch.rand(3, 8, 8)
-    img = _to_pil_uint8(frame)
-    assert img.mode == "RGB"
-    assert img.size == (8, 8)  # PIL is (W, H)
-    arr = np.asarray(img)
-    assert arr.dtype == np.uint8
-    # Values track the input (allowing for rounding to 0..255).
-    expected = (frame.permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
-    assert np.array_equal(arr, expected)
-
-
-def test_to_pil_uint8_clamps():
-    frame = torch.tensor([-1.0, 2.0]).view(1, 1, 2).expand(3, 1, 2).contiguous()
-    arr = np.asarray(_to_pil_uint8(frame))
-    assert arr.min() == 0 and arr.max() == 255
 
 
 class _Leaf(nn.Module):

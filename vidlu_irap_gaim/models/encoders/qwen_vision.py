@@ -6,9 +6,9 @@ adapter parameters, restoring frozen base tower weights on load.
 """
 
 import torch
-from PIL import Image
 from torch import nn
 
+from vidlu.transforms.data_preparation import prepared_image_batch_to_pil
 from vidlu_irap_gaim.peft_utils import (check_lora_match, make_nf4_quantization_config,
                                         normalize_lora_target_modules)
 
@@ -40,13 +40,6 @@ def _resolve_vision_tower(model: nn.Module) -> tuple[nn.Module, str]:
         f"Tried {_VISION_TOWER_ATTR_PATHS}; top-level children are {available}. "
         f"Update _VISION_TOWER_ATTR_PATHS."
     )
-
-
-def _to_pil_uint8(frame: torch.Tensor) -> Image.Image:
-    """Converts a single ``(3, H, W)`` tensor in ``[0, 1]`` to a uint8 RGB PIL image."""
-    arr = (frame.detach().float().clamp(0, 1) * 255).round().to(torch.uint8)
-    arr = arr.permute(1, 2, 0).cpu().numpy()  # (H, W, 3)
-    return Image.fromarray(arr, mode="RGB")
 
 
 class Qwen3VLVisionEncoder(FrameEncoder):
@@ -150,7 +143,7 @@ class Qwen3VLVisionEncoder(FrameEncoder):
                 images=frame.clamp(0, 1), do_rescale=False, return_tensors="pt"
             )
         else:
-            images = [_to_pil_uint8(frame[i]) for i in range(B)]
+            images = prepared_image_batch_to_pil(frame)
             proc = self._image_processor(images=images, return_tensors="pt")
 
         # Read while still on the CPU, so that the grid costs no device-to-host sync. The
