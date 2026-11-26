@@ -50,6 +50,21 @@ def test_resuming_keeps_the_experiment_info_of_the_first_session(tmpdir):
     assert Checkpoint.load(resumed.last_checkpoint_path).info["info"] == dict(name="Foo")
 
 
+def test_the_loaded_checkpoint_name_is_that_of_the_checkpoint_loaded_last(tmpdir):
+    cpman = CheckpointManager(checkpoints_root=tmpdir, experiment_name="test", n_recent_kept=2,
+                              perf_func=lambda s: s['s'], name_suffix_func=lambda s: str(s['s']))
+    assert cpman.loaded_checkpoint_name is None
+    cpman.save(dict(s=0), dict(s=2))
+    cpman.save(dict(s=1), dict(s=1))
+    assert cpman.loaded_checkpoint_name is None
+    cpman.load_best()
+    assert cpman.loaded_checkpoint_name == "0_2"
+    cpman.load_last()
+    assert cpman.loaded_checkpoint_name == "1_1"
+    cpman.restart()
+    assert cpman.loaded_checkpoint_name is None
+
+
 @pytest.mark.parametrize("scores", [{0: 2, 1: 4, 2: 3}])
 def test_find_checkpoint_dir_agrees_with_the_checkpoint_manager(tmpdir, scores):
     """`find_checkpoint_dir` reads the saved files instead of instantiating a `CheckpointManager`,

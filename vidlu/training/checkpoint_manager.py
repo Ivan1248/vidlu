@@ -270,6 +270,7 @@ class CheckpointManager:
         self.perf_func, self.log_func, self.name_suffix_func = perf_func, log_func, name_suffix_func
 
         self.last_index = -1
+        self.loaded_checkpoint_name: str | None = None  # the checkpoint loaded last, if any
         self.sync()
         self.resuming_required = not state_loaded and start_mode != "restart" and len(
             self.saved) > 0
@@ -297,6 +298,7 @@ class CheckpointManager:
     def restart(self):
         self.remove_old_checkpoints(0, 0)  # does not remove checkpoints when called from __init__
         self.last_index = -1
+        self.loaded_checkpoint_name = None
         self.resuming_required = False
 
     def sync(self):
@@ -358,6 +360,7 @@ class CheckpointManager:
         cp = Checkpoint.load(path, map_location=map_location)
         self.last_index = (pi if isinstance(pi := cp.progress_info, dict) else pi.__dict__)["index"]
         self.info = cp.info["info"]
+        self.loaded_checkpoint_name = path.name
         self.resuming_required = False
         return cp.state, cp.summary, self.last_index
 
