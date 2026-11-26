@@ -31,17 +31,27 @@ class ExtensionDict(NameDict):
 
 
 class LazyObjectProxy:
+    """A proxy that creates the object on first attribute access and forwards attribute reads,
+    assignments and deletions to it."""
+
     def __init__(self, factory):
-        self._lazy_factory = factory
-        self._lazy_obj = None
+        object.__setattr__(self, "_lazy_factory", factory)
+        object.__setattr__(self, "_lazy_obj", None)
 
     def __load(self):
         if object.__getattribute__(self, "_lazy_obj") is None:
-            self._lazy_obj = object.__getattribute__(self, "_lazy_factory")()
+            object.__setattr__(self, "_lazy_obj", object.__getattribute__(self, "_lazy_factory")())
+        return object.__getattribute__(self, "_lazy_obj")
 
     def __getattribute__(self, item):
-        LazyObjectProxy.__load(self)
-        return getattr(object.__getattribute__(self, "_lazy_obj"), item)
+        return getattr(LazyObjectProxy.__load(self), item)
+
+    def __setattr__(self, name, value):
+        # An attribute set on the proxy itself would not be read, since reads go to the object.
+        setattr(LazyObjectProxy.__load(self), name, value)
+
+    def __delattr__(self, name):
+        delattr(LazyObjectProxy.__load(self), name)
 
 
 class LazyModule(LazyObjectProxy):

@@ -26,6 +26,16 @@ def test_import_extension_module_resolves_extension_names(test_extension):
     assert vext.import_extension_module("testext") is sys.modules["vidlu_testext"]
 
 
+def test_lazy_module_forwards_attribute_assignment_and_deletion(test_extension):
+    """`--pre` code such as `ext.f = partial(ext.f, ...)` must change what later reads see."""
+    proxy = vext.extensions["testext"]
+    proxy.value = 2
+    assert proxy.value == 2
+    assert sys.modules["vidlu_testext"].value == 2
+    del proxy.value
+    assert not hasattr(sys.modules["vidlu_testext"], "value")
+
+
 def test_import_extension_module_keeps_other_names(test_extension):
     assert vext.import_extension_module("vidlu_testext.sub") is sys.modules["vidlu_testext.sub"]
     assert vext.import_extension_module("json") is sys.modules["json"]
