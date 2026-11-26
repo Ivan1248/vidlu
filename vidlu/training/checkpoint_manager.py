@@ -348,7 +348,7 @@ class CheckpointManager:
         self._logger.info(f"Loading checkpoint {path.name}.")
         cp = Checkpoint.load(path, map_location=map_location)
         self.last_index = (pi if isinstance(pi := cp.progress_info, dict) else pi.__dict__)["index"]
-        self.info = cp.info
+        self.info = cp.info["info"]
         self.resuming_required = False
         return cp.state, cp.summary, self.last_index
 

@@ -2,7 +2,7 @@ from functools import partial
 
 import pytest
 
-from vidlu.training.checkpoint_manager import CheckpointManager, find_checkpoint_dir
+from vidlu.training.checkpoint_manager import Checkpoint, CheckpointManager, find_checkpoint_dir
 
 
 # `scores` maps the number of the training run to its performance. `kept` are the indices of the
@@ -38,6 +38,16 @@ def test_training_experiment(tmpdir, scores, kept):
     cpman3.save(dict(s=8), dict(i=0, s=8))
     cpman4: CheckpointManager = cpman_f(start_mode='restart')
     assert len(cpman4.saved) == 0
+
+
+def test_resuming_keeps_the_experiment_info_of_the_first_session(tmpdir):
+    cpman_f = partial(CheckpointManager, checkpoints_root=tmpdir, experiment_name="test",
+                      perf_func=lambda s: s['s'])
+    cpman_f(experiment_info=dict(name="Foo")).save(dict(s=0), dict(s=0))
+    resumed = cpman_f(experiment_info=dict(name="Bar"), start_mode="resume")
+    resumed.load_last()
+    resumed.save(dict(s=1), dict(s=1))
+    assert Checkpoint.load(resumed.last_checkpoint_path).info["info"] == dict(name="Foo")
 
 
 @pytest.mark.parametrize("scores", [{0: 2, 1: 4, 2: 3}])
