@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -21,6 +22,8 @@ import vidlu.utils.distributed as vud
 
 # from torch.utils.tensorboard import SummaryWriter
 from vidlu import factories
+from vidlu.example_rows import UnsupportedBatchError, make_example_rows
+from vidlu.tracking import TableCell, WandbTracker, get_wandb_run_id_path
 from vidlu.training import CheckpointManager, EpochLoop, IterState, Trainer, get_validation_data
 from vidlu.utils.logger import Logger
 from vidlu.utils.misc import Stopwatch, indent_print, query_user, try_input
@@ -30,7 +33,8 @@ DEFAULT_INTERACT_SHORTCUTS: T.Mapping[str, str] = {"i": "embed()", "skip": "loop
 
 
 class MetricTracker(T.Protocol):
-    """Optional sink for scalar metrics (e.g. a TensorBoard/W&B backend).
+    """Optional sink for scalar metrics, images and example tables (e.g. a TensorBoard/W&B
+    backend).
 
     A no-op seam: `report_metrics` calls this when a tracker is supplied, so a
     backend can be plugged in later without touching call sites. None is the
@@ -43,7 +47,54 @@ class MetricTracker(T.Protocol):
     def log_images(self, images: T.Mapping[str, T.Any], step: int,
                    split: str | None = None) -> None: ...
 
+    def log_table(self, name: str, rows: T.Sequence[T.Mapping[str, TableCell]], step: int,
+                  split: str | None = None) -> None: ...
+
     def finish(self, exit_code: int = 0) -> None: ...
+
+
+def get_checkpoint_evaluation_split_name(
+        split_name: str, checkpoint_resumption: T.Literal["best", "last"] | None) -> str:
+    """Returns the split name under which an evaluation of `split_name` with the loaded
+    checkpoint is tracked: `<split>_best`, `<split>_last`, or `<split>_init` if no checkpoint was
+    loaded (see `TrainingExperiment.checkpoint_resumption`)."""
+    return f"{split_name}_{'init' if checkpoint_resumption is None else checkpoint_resumption}"
+
+
+class CheckpointEvaluationTracker:
+    """A `MetricTracker` that logs evaluations of the model as loaded by an experiment to
+    `tracker` under the split names of `get_checkpoint_evaluation_split_name`, so that they do
+    not mix with the per-epoch history of the training run that `tracker` continues.
+
+    Raises:
+        ValueError: When something is logged without a split name, which would put it among
+            the keys of the training run without a split.
+    """
+
+    def __init__(self, tracker: MetricTracker,
+                 checkpoint_resumption: T.Literal["best", "last"] | None):
+        self.tracker = tracker
+        self.checkpoint_resumption = checkpoint_resumption
+
+    def _get_split_name(self, split: str | None) -> str:
+        if split is None:
+            raise ValueError("A checkpoint evaluation is tracked only with a split name.")
+        return get_checkpoint_evaluation_split_name(split, self.checkpoint_resumption)
+
+    def log_scalars(self, metrics: T.Mapping[str, T.Any], step: int,
+                    split: str | None = None) -> None:
+        self.tracker.log_scalars(metrics, step, split=self._get_split_name(split))
+
+    def log_images(self, images: T.Mapping[str, T.Any], step: int,
+                   split: str | None = None) -> None:
+        self.tracker.log_images(images, step, split=self._get_split_name(split))
+
+    def log_table(self, name: str, rows: T.Sequence[T.Mapping[str, TableCell]], step: int,
+                  split: str | None = None) -> None:
+        self.tracker.log_table(name, rows, step, split=self._get_split_name(split))
+
+    def finish(self, exit_code: int = 0) -> None:
+        self.tracker.finish(exit_code=exit_code)
 
 
 @dataclass
@@ -201,7 +252,6 @@ class ProgressMonitor(TrainingCallback):
         self.line_width = line_width
         self.special_format = special_format or {}
 
-        self.eval_epochs = get_report_iters(eval_count, epoch_count)
         self.batch_count = None
         self.report_iters = None  # Computed on first epoch when batch_count is known
         self.epoch_time = -1
@@ -332,16 +382,17 @@ def get_checkpoint_val_data_key(data: T.Mapping[str, T.Any]) -> str | None:
 
 
 class ValidationCheckpointHandler(TrainingCallback):
-    """Evaluates the validation data entries (`get_validation_data`) at the evaluation epochs and
-    saves a checkpoint ranked by the main metric on the entry `checkpoint_val_data_key`, or no
-    checkpoint if it is None.
+    """Evaluates the validation data entries (`get_validation_data`) at the evaluation epochs
+    `eval_epochs` and saves a checkpoint ranked by the main metric on the entry
+    `checkpoint_val_data_key`, or no checkpoint if it is None.
 
     Raises:
         ValueError: If `checkpoint_val_data_key` is not the key of a validation data entry.
     """
 
     def __init__(self, data, cpman: CheckpointManager, main_metrics: T.Sequence[str],
-                 eval_count, epoch_count, logger: Logger, checkpoint_val_data_key: str | None):
+                 eval_epochs: T.Collection[int], logger: Logger,
+                 checkpoint_val_data_key: str | None):
         if checkpoint_val_data_key is not None and (
                 checkpoint_val_data_key not in get_validation_data(data)):
             raise ValueError(f"The checkpoints cannot be ranked by {checkpoint_val_data_key!r},"
@@ -350,7 +401,7 @@ class ValidationCheckpointHandler(TrainingCallback):
         self.data = data
         self.cpman = cpman
         self.main_metrics = main_metrics
-        self.eval_epochs = get_report_iters(eval_count, epoch_count)
+        self.eval_epochs = eval_epochs
         self.logger = logger
         self.checkpoint_val_data_key = checkpoint_val_data_key
 
@@ -404,6 +455,58 @@ class QuickValidationHandler(TrainingCallback):
 
     def __repr__(self):
         return f"QuickValidationHandler(quick_eval_count={self.quick_eval_count})"
+
+
+class ExampleReporter(TrainingCallback):
+    """Logs the first examples of a batch, with the step result, as a tracker table named
+    "examples" (see `make_example_rows`).
+
+    The reported batches are the first training batch of each epoch in `eval_epochs` and the
+    first batch of each evaluation on a split in `split_names`. The names of the columns that
+    `make_example_rows` omits are logged once per split. A batch that `make_example_rows` cannot
+    render (`UnsupportedBatchError`) is not reported, which is logged once per split, so that
+    reporting does not stop training.
+    """
+
+    def __init__(self, tracker: MetricTracker, logger: Logger, eval_epochs: T.Collection[int],
+                 split_names: T.Collection[str], max_num_rows: int = 8):
+        self.tracker = tracker
+        self.logger = logger
+        self.eval_epochs = eval_epochs
+        self.split_names = split_names
+        self.max_num_rows = max_num_rows
+        self._logged_split_names = set()
+
+    def _log_once_per_split(self, split: str, message: str):
+        if split not in self._logged_split_names:
+            self._logged_split_names.add(split)
+            self.logger.log(message)
+
+    def _report(self, state: IterState, split: str, step: int):
+        try:
+            rows, omitted_column_names = make_example_rows(state.batch, state.result,
+                                                           self.max_num_rows)
+        except UnsupportedBatchError as e:
+            self._log_once_per_split(split, f"Examples of {split!r} are not reported: {e}")
+            return
+        self._log_once_per_split(split, f"Example columns omitted from the {split!r} tracker"
+                                        f" table: {', '.join(omitted_column_names) or '(none)'}.")
+        self.tracker.log_table("examples", rows, step=step, split=split)
+
+    def on_training_iter_completed(self, state: IterState):
+        if state.epoch in self.eval_epochs and state.iteration == 0:
+            self._report(state, "train", step=training_progress_step(state))
+
+    def on_evaluation_iter_completed(self, state: IterState):
+        # Evaluation epochs need no check: validation runs only in them and initially.
+        split_name = getattr(state, 'split_name', None)
+        if state.iteration == 0 and split_name in self.split_names:
+            self._report(state, split_name,
+                         step=training_progress_step(self.trainer.training.state))
+
+    def __repr__(self):
+        return (f"ExampleReporter(eval_epochs={sorted(self.eval_epochs)},"
+                f" split_names={sorted(self.split_names)}, max_num_rows={self.max_num_rows})")
 
 
 class InteractiveController(TrainingCallback):
@@ -489,19 +592,24 @@ def define_training_loop_actions(
                           f"trainer.eval_count={trainer.eval_count} to ensure proper training behavior.")
     elif eval_count is None:
         eval_count = int(os.environ.get('VIDLU_EVAL_COUNT', 200))
+    eval_epochs = get_report_iters(eval_count, trainer.epoch_count)
 
     callbacks = [ProgressMonitor(
         logger=logger, eval_count=eval_count, epoch_count=trainer.epoch_count,
         min_train_report_count=min_train_report_count, line_width=line_width,
         special_format=special_format, tracker=tracker),
         ValidationCheckpointHandler(
-            data=data, cpman=cpman, main_metrics=main_metrics, eval_count=eval_count,
-            epoch_count=trainer.epoch_count, logger=logger,
-            checkpoint_val_data_key=get_checkpoint_val_data_key(data))]
+            data=data, cpman=cpman, main_metrics=main_metrics, eval_epochs=eval_epochs,
+            logger=logger, checkpoint_val_data_key=get_checkpoint_val_data_key(data))]
     if "val_quick" in data:
         callbacks.append(QuickValidationHandler(
             data=data, quick_eval_count=quick_eval_count,
             epoch_count=trainer.epoch_count))
+    if tracker is not None:
+        # val_quick is evaluated many times per epoch, and its first batch is that of val.
+        callbacks.append(ExampleReporter(
+            tracker=tracker, logger=logger, eval_epochs=eval_epochs,
+            split_names=set(get_validation_data(data)) - {"val_quick"}))
     callbacks.append(InteractiveController(data=data, cpman=cpman, logger=logger,
                                            main_metrics=main_metrics,
                                            interact_shortcuts=interact_shortcuts,
@@ -637,6 +745,13 @@ def load_checkpoint_for_resume(cpman, resume, map_location=None):
     return load(map_location=map_location)
 
 
+def get_loaded_checkpoint(cpman: CheckpointManager,
+                          resume) -> T.Literal["best", "last"] | None:
+    """Returns the checkpoint that `TrainingExperiment.from_args` loads with `cpman`: the one
+    that `resume` resumes from, or None if no checkpoint is loaded."""
+    return get_checkpoint_resumption(resume) if cpman.resuming_required else None
+
+
 def create_checkpoint_manager(training_args: TrainingExperimentFactoryArgs, checkpoints_root):
     a = training_args
     experiment_id = get_experiment_path(training_args)
@@ -653,26 +768,59 @@ def create_checkpoint_manager(training_args: TrainingExperimentFactoryArgs, chec
     return cpman
 
 
-def make_tracker(training_args: TrainingExperimentFactoryArgs,
-                 cpman: CheckpointManager) -> "MetricTracker | None":
-    """Creates the metric-tracking backend selected by `training_args.tracker`.
+def _this_process_tracks(training_args: TrainingExperimentFactoryArgs) -> bool:
+    """Returns whether this process tracks: a tracker is selected and the process is the main one.
 
-    Returns None when tracking is disabled or in non-main distributed processes.
+    Raises:
+        ValueError: If the selected tracker is unknown.
+    """
+    if training_args.tracker is None or not vud.is_main_process():
+        return False
+    if training_args.tracker != "wandb":
+        raise ValueError(f"Unknown tracker: {training_args.tracker!r}. Supported: \"wandb\".")
+    return True
+
+
+def make_tracker(training_args: TrainingExperimentFactoryArgs,
+                 experiment_dir: Path) -> "MetricTracker | None":
+    """Creates the metric-tracking backend selected by `training_args.tracker`, which starts or
+    continues the tracker run of the experiment in `experiment_dir`.
+
+    Returns:
+        The tracker, or None when tracking is disabled or in non-main distributed processes.
     """
     a = training_args
-    if a.tracker is None or not vud.is_main_process():
+    if not _this_process_tracks(a):
         return None
-    if a.tracker != "wandb":
-        raise ValueError(f"Unknown tracker: {a.tracker!r}. Supported: \"wandb\".")
-    from vidlu.tracking import WandbTracker
     # device is not serializable and tracker is redundant in the stored config.
     non_config_fields = {"device", "tracker"}
     assert non_config_fields <= vars(a).keys(), "Excluded field renamed in the args dataclass?"
     config = {k: v for k, v in vars(a).items() if k not in non_config_fields}
     config["command"] = get_experiment_command(a)
-    return WandbTracker(run_name=get_experiment_command(a, ""), config=config,
-                        run_id_path=cpman.experiment_dir / "wandb_run_id.txt",
-                        resume=a.resume not in (None, "restart"))
+    return WandbTracker(run_id_path=get_wandb_run_id_path(experiment_dir),
+                        resume=None if a.resume in (None, "restart") else "allow",
+                        run_name=get_experiment_command(a, ""), config=config)
+
+
+def make_checkpoint_evaluation_tracker(
+        training_args: TrainingExperimentFactoryArgs, experiment_dir: Path,
+        checkpoint_resumption: T.Literal["best", "last"] | None) -> "MetricTracker | None":
+    """Creates a `CheckpointEvaluationTracker` that logs to the existing run of the tracker
+    selected by `training_args.tracker`, the training run of the experiment in
+    `experiment_dir`, without changing its name and configuration.
+
+    Returns:
+        The tracker, or None when tracking is disabled or in non-main distributed processes.
+
+    Raises:
+        FileNotFoundError, ValueError: If the experiment has no tracker run (see
+            `vidlu.tracking.read_wandb_run_id`).
+    """
+    if not _this_process_tracks(training_args):
+        return None
+    return CheckpointEvaluationTracker(
+        WandbTracker(run_id_path=get_wandb_run_id_path(experiment_dir), resume="must"),
+        checkpoint_resumption)
 
 
 def load_parameters(model, params_str, params_dir):
@@ -773,7 +921,17 @@ class TrainingExperiment:
         return get_checkpoint_val_data_key(self.data)
 
     @staticmethod
-    def from_args(training_args: TrainingExperimentFactoryArgs, dirs):
+    def from_args(training_args: TrainingExperimentFactoryArgs, dirs, *,
+                  cpman: CheckpointManager | None = None,
+                  tracker: "MetricTracker | None" = None):
+        """Creates the experiment of `training_args`. It does not start or finish a tracker run
+        (see `open_experiment`).
+
+        Args:
+            cpman: The checkpoint manager of the experiment. None creates it with
+                `create_checkpoint_manager`.
+            tracker: The tracker that the experiment logs to, or None for no tracking.
+        """
         _check_dirs(dirs)
         logger = Logger(emit=tqdm.write)
         a = training_args
@@ -784,9 +942,12 @@ class TrainingExperiment:
         with indent_print("\nSetting device and setting up distributed training..."):
             device, distributed = get_device_and_distributed_flag(a.device, a.distributed)
 
-        with indent_print('\nInitializing checkpoint manager and tracker...'):
-            experiment.cpman = cpman = create_checkpoint_manager(a, dirs.saved_states)
-            experiment.tracker = tracker = make_tracker(a, cpman)
+        if cpman is None:
+            with indent_print('\nInitializing checkpoint manager...'):
+                cpman = create_checkpoint_manager(a, dirs.saved_states)
+        experiment.cpman, experiment.tracker = cpman, tracker
+        resuming_required = cpman.resuming_required
+        checkpoint_resumption = get_loaded_checkpoint(cpman, a.resume)
 
         try:
             with indent_print('\nInitializing data...'):
@@ -814,7 +975,6 @@ class TrainingExperiment:
                                          main_metrics=main_metrics, tracker=tracker,
                                          quick_eval_count=a.quick_eval_count)
         finally:
-            resuming_required = cpman.resuming_required
             if resuming_required:
                 state, summary, _ = load_checkpoint_for_resume(cpman, a.resume, map_location=device)
                 logger.load_state_dict(summary['logger'])
@@ -829,7 +989,36 @@ class TrainingExperiment:
                 print(a.params)
                 load_parameters(model, a.params, dirs.pretrained)
 
-        return TrainingExperiment(
-            **experiment.__dict__,
-            checkpoint_resumption=(get_checkpoint_resumption(a.resume) if resuming_required
-                                   else None), logger=logger, training_args=training_args)
+        return TrainingExperiment(**experiment.__dict__,
+                                  checkpoint_resumption=checkpoint_resumption, logger=logger,
+                                  training_args=training_args)
+
+
+@contextlib.contextmanager
+def open_experiment(training_args: TrainingExperimentFactoryArgs, dirs, *,
+                    track_checkpoint_evaluation: bool = False) -> T.Iterator[TrainingExperiment]:
+    """Creates the experiment of `training_args` with its tracker, and finishes the tracker run
+    when the `with` block ends, with exit code 1 if an exception propagates, also from the
+    creation of the experiment.
+
+    Args:
+        track_checkpoint_evaluation: Whether the tracker logs evaluations of the loaded
+            checkpoint to the existing tracker run of the experiment
+            (`make_checkpoint_evaluation_tracker`) instead of tracking training
+            (`make_tracker`).
+    """
+    with indent_print('\nInitializing checkpoint manager and tracker...'):
+        cpman = create_checkpoint_manager(training_args, dirs.saved_states)
+        tracker = (make_checkpoint_evaluation_tracker(
+                       training_args, cpman.experiment_dir,
+                       get_loaded_checkpoint(cpman, training_args.resume))
+                   if track_checkpoint_evaluation
+                   else make_tracker(training_args, cpman.experiment_dir))
+    try:
+        yield TrainingExperiment.from_args(training_args, dirs, cpman=cpman, tracker=tracker)
+    except BaseException:
+        if tracker is not None:
+            tracker.finish(exit_code=1)
+        raise
+    if tracker is not None:
+        tracker.finish(exit_code=0)

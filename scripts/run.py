@@ -25,6 +25,7 @@ from vidlu.experiments import (
     TrainingExperimentFactoryArgs,
     get_experiment_command,
     get_rng_seed,
+    open_experiment,
     seed_rngs,
 )
 from vidlu.training import get_training_data
@@ -79,10 +80,10 @@ def get_profiler():
     return profile(use_cuda=torch.cuda.is_available())
 
 
-def make_experiment(args, dirs, **factory_arg_overrides):
+def make_factory_args(args, **factory_arg_overrides) -> TrainingExperimentFactoryArgs:
+    """Returns the experiment arguments in the command-line arguments `args`, with overrides."""
     factory_args = call_with_assignable_args(TrainingExperimentFactoryArgs, args.__dict__)
-    return TrainingExperiment.from_args(dc.replace(factory_args, **factory_arg_overrides),
-                                        dirs=dirs)
+    return dc.replace(factory_args, **factory_arg_overrides)
 
 
 @torch.no_grad()
@@ -121,7 +122,6 @@ def set_up_dry_run(exp):
 
 
 def train(args):
-    exp = None
     try:
         if args.distributed:
             dist.init_process_group(os.environ.get("VIDLU_DIST_INIT", 'gloo'))
@@ -135,66 +135,69 @@ def train(args):
             fetch_remote_experiment(args, dirs)
 
         # Tracking is disabled in a dry run because it has effects outside the experiment.
-        exp = make_experiment(args, dirs=dirs, tracker=None if args.dry_run else args.tracker)
-
-        if args.dry_run:
-            set_up_dry_run(exp)
-
-        is_resuming = args.resume not in (None, "restart")
-        (print if is_resuming else exp.logger.log)(
-            "Resume command:\n\x1b[0;30;42m" + get_experiment_command(args) + "\x1b[0m")
-        (print if is_resuming else exp.logger.log)(f"RNG seed: {get_rng_seed(args.seed)}")
-
-        with get_profiler() if args.profile else ctx.suppress() as prof:
-            if not args.no_init_eval:
-                print('\nEvaluating initially...')
-                eval_on_test_sets(exp, prefix="val")
-            if not args.dry_run:
-                log_run('cont.' if args.resume else 'start')
-
-            print(('\nContinuing' if args.resume not in (
-                "restart", None) else 'Starting') + ' training...')
-            training_datasets = get_training_data(exp.data)
-
-            torch.cuda.empty_cache()
-            exp.trainer.train(*training_datasets.values(), restart=False)
-
-            if args.eval_with_pop_stats:
-                with vtu.preserve_state(exp.trainer.model):
-                    approximate_pop_stats(exp, exp.data.train)
-                    print(f'\nEvaluating using approximate population statistics...')
-                    eval_on_test_sets(exp, prefix="val")
-
-            if not args.dry_run:
-                log_run('done', str(exp.cpman.id_to_perf))
-
-            if args.train_eval:
-                for name, ds in training_datasets.items():
-                    print(f'\nEvaluating on training data ({name})...')
-                    try:
-                        exp.trainer.eval(ds, split_name=name)
-                    except ValueError as e:
-                        if 'not enough values to unpack' in e.args[0]:
-                            warnings.warn(e.args[0])
-                        else:
-                            raise
-            print(exp.cpman.id_to_perf)
-
-        if args.profile:
-            print(prof.key_averages().table(sort_by="self_cuda_time_total"))
-
-        exp.cpman.remove_old_checkpoints()
-        print(f"\nRNG seed: {get_rng_seed(args.seed)}")
-        print(f'State saved in\n{exp.cpman.last_checkpoint_path}')
-
-        if dirs.cache is not None:
-            cache_cleanup_time = int(os.environ.get("VIDLU_DATA_CACHE_CLEANUP_TIME", 60))
-            clean_up_dataset_cache(dirs.cache / 'datasets', timedelta(days=cache_cleanup_time))
+        factory_args = make_factory_args(args, tracker=None if args.dry_run else args.tracker)
+        with open_experiment(factory_args, dirs) as exp:
+            train_experiment(args, exp)
     finally:
-        if exp is not None and exp.tracker is not None:
-            exp.tracker.finish(exit_code=0 if sys.exc_info()[0] is None else 1)
         if args.distributed and dist.is_initialized():
             dist.destroy_process_group()
+
+
+def train_experiment(args, exp: TrainingExperiment):
+    """Trains and evaluates the experiment `exp` of the command-line arguments `args`."""
+    if args.dry_run:
+        set_up_dry_run(exp)
+
+    is_resuming = args.resume not in (None, "restart")
+    (print if is_resuming else exp.logger.log)(
+        "Resume command:\n\x1b[0;30;42m" + get_experiment_command(args) + "\x1b[0m")
+    (print if is_resuming else exp.logger.log)(f"RNG seed: {get_rng_seed(args.seed)}")
+
+    with get_profiler() if args.profile else ctx.suppress() as prof:
+        if not args.no_init_eval:
+            print('\nEvaluating initially...')
+            eval_on_test_sets(exp, prefix="val")
+        if not args.dry_run:
+            log_run('cont.' if args.resume else 'start')
+
+        print(('\nContinuing' if args.resume not in (
+            "restart", None) else 'Starting') + ' training...')
+        training_datasets = get_training_data(exp.data)
+
+        torch.cuda.empty_cache()
+        exp.trainer.train(*training_datasets.values(), restart=False)
+
+        if args.eval_with_pop_stats:
+            with vtu.preserve_state(exp.trainer.model):
+                approximate_pop_stats(exp, exp.data.train)
+                print(f'\nEvaluating using approximate population statistics...')
+                eval_on_test_sets(exp, prefix="val")
+
+        if not args.dry_run:
+            log_run('done', str(exp.cpman.id_to_perf))
+
+        if args.train_eval:
+            for name, ds in training_datasets.items():
+                print(f'\nEvaluating on training data ({name})...')
+                try:
+                    exp.trainer.eval(ds, split_name=name)
+                except ValueError as e:
+                    if 'not enough values to unpack' in e.args[0]:
+                        warnings.warn(e.args[0])
+                    else:
+                        raise
+        print(exp.cpman.id_to_perf)
+
+    if args.profile:
+        print(prof.key_averages().table(sort_by="self_cuda_time_total"))
+
+    exp.cpman.remove_old_checkpoints()
+    print(f"\nRNG seed: {get_rng_seed(args.seed)}")
+    print(f'State saved in\n{exp.cpman.last_checkpoint_path}')
+
+    if dirs.cache is not None:
+        cache_cleanup_time = int(os.environ.get("VIDLU_DATA_CACHE_CLEANUP_TIME", 60))
+        clean_up_dataset_cache(dirs.cache / 'datasets', timedelta(days=cache_cleanup_time))
 
 
 def get_experiment_dir(args):
@@ -216,27 +219,27 @@ def test(args):
         warnings.warn("`resume` is set to `False`. The initial parameters will be tested.")
 
     # Tracking is disabled in a dry run because it has effects outside the experiment.
-    e = make_experiment(args, dirs=dirs, tracker=None if args.dry_run else args.tracker)
+    factory_args = make_factory_args(args, tracker=None if args.dry_run else args.tracker)
+    with open_experiment(factory_args, dirs, track_checkpoint_evaluation=True) as e:
+        if args.dry_run:
+            set_up_dry_run(e)
 
-    if args.dry_run:
-        set_up_dry_run(e, args.num_dry_run_iterations)
-
-    if (module_arg := args.module) is not None:
-        # Only the first ':' separates the module, as the expression can contain ':'.
-        module_name, _, expression = module_arg.partition(':')
-        expression = expression or 'run'
-        from vidlu.extensions import extensions, import_extension_module
-        module = import_extension_module(module_name)
-        if expression.isidentifier():
-            result = getattr(module, expression)(e)
+        if (module_arg := args.module) is not None:
+            # Only the first ':' separates the module, as the expression can contain ':'.
+            module_name, _, expression = module_arg.partition(':')
+            expression = expression or 'run'
+            from vidlu.extensions import extensions, import_extension_module
+            module = import_extension_module(module_name)
+            if expression.isidentifier():
+                result = getattr(module, expression)(e)
+            else:
+                eval_globals = {**vars(module), **extensions}
+                result = eval(expression, eval_globals, locals())
         else:
-            eval_globals = {**vars(module), **extensions}
-            result = eval(expression, eval_globals, locals())
-    else:
-        print('Starting evaluation (test/val):...')
-        eval_on_test_sets(e, prefix="test")
-        print('Starting evaluation (train):...')
-        e.trainer.eval(e.data.train)
+            print('Starting evaluation (test/val):...')
+            eval_on_test_sets(e, prefix="test")
+            print('Starting evaluation (train):...')
+            e.trainer.eval(e.data.train, split_name="train")
 
 
 # Argument parsing #################################################################################
@@ -303,7 +306,9 @@ def add_standard_arguments(parser, func):
     # reporting, debugging
     parser.add_argument("--tracker", type=str, choices=["wandb"], default=None,
                         help="Experiment tracking backend. Configure via the WANDB_PROJECT,"
-                             + " WANDB_ENTITY and WANDB_MODE environment variables.")
+                             + " WANDB_ENTITY and WANDB_MODE environment variables. `test` logs"
+                             + " to the existing run of the training, under the split names"
+                             + " '<split>_best', '<split>_last' or '<split>_init'.")
     parser.add_argument("--dry_run", action='store_true',
                         help="Run the experiment without saving checkpoints, logging the run, or tracking.")
     parser.add_argument("--debug", help="", action='store_true')

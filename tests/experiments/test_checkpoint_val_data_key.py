@@ -17,5 +17,5 @@ def test_the_handler_refuses_a_key_of_no_validation_entry(checkpoint_val_data_ke
     with pytest.raises(ValueError):
         ValidationCheckpointHandler(
             data={"train": [], "val": [], "test": []}, cpman=None, main_metrics=[],
-            eval_count=1, epoch_count=1, logger=None,
+            eval_epochs={0}, logger=None,
             checkpoint_val_data_key=checkpoint_val_data_key)
