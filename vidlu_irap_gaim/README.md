@@ -662,12 +662,20 @@ attribute average, which is NaN only if no attribute has a defined value; the sa
 |---|---|---|
 | `'logits'` (default) | `SupervisedStep` and every trainer built on it | log-softmax is applied |
 | `'probs'` | `MultiScaleSupervisedStep` (`irap_local_rec_trainer_multiscale`) | the log is taken directly |
-| `'hard'` | VLM text parsing (`vlm_inference`, `agent_classify`, VLM fine-tuning eval), `baseline_random` | `NLL`/`Brier`/`mNLL` are left out; requesting them raises |
+| `'hard'` | VLM text parsing (`vlm_inference`, `agent_classify`, VLM fine-tuning evaluation), `baseline_random` | `NLL`/`Brier`/`mNLL`/`MRP90` are left out, and requesting them raises an error |
 
 Metrics come from `--metrics`, not from the trainer, so a mismatch cannot be detected: `'logits'`
 on probabilities is silently wrong, and `'logits'` on one-hot outputs gives finite nonsense.
 Zero probability on the true class is reported as an infinite `NLL` rather than clamped away.
 `NLL` cannot be a `--main_metrics` choice yet because the checkpoint manager maximizes.
+
+### Manual review proportion (MRP90)
+
+For probabilistic outputs, `get_irap_metrics` also reports the manual review proportion: `MRP90` per attribute and `aMRP90` averaged over attributes. It is the smallest proportion of the labeled segments that has to be reviewed, the least confident predictions first, for the mF1 of the attribute to reach 0.9. A reviewed segment counts as predicted correctly. The confidence of a prediction is its highest predicted probability. `MRP90` is 0 if mF1 already reaches 0.9, and lower is better.
+
+The values are computed by [`irap_evaluation`](https://github.com/Ivan1248/irap-tools/blob/main/packages/irap_evaluation/docs/evaluation.md#manual-review-proportion), so they are those that `irap-eval` reports for a prediction file of the same outputs. The other metrics are sums over batches. `ManualReviewMetrics` instead keeps the targets and predicted distributions of all examples until the metrics are computed, because the simulated review needs the order of all confidences.
+
+Like `NLL`, `MRP90` needs `output_kind` `'logits'` or `'probs'` and cannot be a `--main_metrics` choice yet.
 
 ### Dynamic balanced recall weights
 
@@ -1433,12 +1441,13 @@ For releases that do not use the default `$IRAP_HOME/IRAP_BIH_METADATA` (e.g. IR
 
 | Symbol | Description |
 |--------|-------------|
-| `get_irap_metrics(dataset, class_counts, attrs_to_include, min_class_supports, output_kind)` | Canonical metric factory: one `MultiAttributeClassificationMetrics` requesting `get_irap_metric_names(...)` (`amF1`, `amP`, `amR`, `aA`, `aMCC`, plus `amF1_suppN` / `mF1_suppN` / `nc_suppN` per threshold; with `output_kind` `'logits'`/`'probs'` also `aNLL`, `aBrier`, `amNLL`, `amNLL_suppN`) |
+| `get_irap_metrics(dataset, class_counts, attrs_to_include, min_class_supports, output_kind)` | Canonical metric factory: one `MultiAttributeClassificationMetrics` requesting `get_irap_metric_names(...)` (`amF1`, `amP`, `amR`, `aA`, `aMCC`, plus `amF1_suppN` / `mF1_suppN` / `nc_suppN` per threshold; with `output_kind` `'logits'`/`'probs'` also `aNLL`, `aBrier`, `amNLL`, `amNLL_suppN`, `aMRP90`) |
 | `get_irap_metric_names(min_class_supports, output_kind)` | The requested metric names: attribute averages (scalars), then the per-attribute metrics (`mF1`, `n`, ...), whose values are dicts. `vidlu.experiments.report_metrics` decides by value type what appears on the console line (Mappings are left to the tracker and `MultiAttributeScorePrinter`), so the metrics carry no reporting information. |
-| `get_irap_attribute_metrics(class_count)` | The same protocol for one attribute (`mF1`, `mP`, `mR`, `n`) — used by sequential enhancement; no `_suppN` or probabilistic variants |
+| `ManualReviewMetrics(class_count, output_kind, ...)`, `MANUAL_REVIEW_METRIC_KIND` | The manual review proportion (`MRP90`) of one attribute, computed by `irap_evaluation`, and the `DistributionMetricKind` through which `get_irap_metrics` adds it to `MultiAttributeClassificationMetrics` |
+| `get_irap_attribute_metrics(class_count, output_kind)`, `get_irap_attribute_metric_names(output_kind)`, `compute_irap_attribute_metrics(targets, outputs, class_count, output_kind)` | The same protocol for one attribute: the metric objects (`mF1`, `mP`, `mR`, `MCC`, `A`, `n`, and `MRP90` for predicted distributions), the names whose averages over attributes `get_irap_metrics` reports, and the values for given outputs. No `_suppN` or scoring-rule variants |
 | `IRAP_ATTRIBUTE_METRIC_NAMES`, `IRAP_MAIN_METRIC` | The metric set and the checkpoint-selection metric, defined once for both |
 | `IRAP_CLASS_SUPPORT_THRESHOLDS` | Default support thresholds `(5, 10)` for the `_suppN` variants |
-| `vidlu.metrics.MultiAttributeClassificationMetrics(attributes, metrics, output_kind, ...)` | The generic metric: `attributes` maps a key to `AttributeSpec(index, class_count)`; per attribute a `ClassificationMetrics` (accuracy, P/R/F1/IoU, MCC, kappa) and, when requested, a `ProbabilisticClassificationMetrics` (NLL, Brier, class-balanced means); `get_confusion_matrices()` feeds `DynamicBalancedRecallWeights` |
+| `vidlu.metrics.MultiAttributeClassificationMetrics(attributes, metrics, output_kind, ...)` | The generic metric: `attributes` maps a key to `AttributeSpec(index, class_count)`; per attribute a `ClassificationMetrics` (accuracy, P/R/F1/IoU, MCC, kappa) and, when requested, a `ProbabilisticClassificationMetrics` (NLL, Brier, class-balanced means) and a metric of each of `extra_distribution_metric_kinds` (`DistributionMetricKind(base_names, metric_f)`); `get_confusion_matrices()` feeds `DynamicBalancedRecallWeights` |
 | `vidlu.metrics.parse_metric_name`, `macro_over_supported`, `select_metrics` | The `[_][a]<base>[_suppN]` name grammar and the support-restricted mean, shared by all metric classes |
 | `MultiAttributeCrossEntropyLoss` | Per-attribute CE loss with optional class weighting |
 | `DynamicBalancedRecallWeights` | Trainer extension for per-epoch class weight recomputation |
