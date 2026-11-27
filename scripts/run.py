@@ -293,7 +293,7 @@ def add_standard_arguments(parser, func):
                         help="No evaluation on the training set.")  # TODO: remove
     parser.add_argument("--train_eval", action='store_true',
                         help="Evaluation on the training set.")
-    parser.add_argument("--quick_eval_count", type=int, default=100,
+    parser.add_argument("--quick_eval_count", type=int, default=25,
                         help="Number of quick evaluations (on val_quick) per training run.")
     parser.add_argument("-s", "--seed", type=int, default=None,
                         help="Training seed, which is part of the experiment ID as"
