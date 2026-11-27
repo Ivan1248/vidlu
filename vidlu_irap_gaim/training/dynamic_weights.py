@@ -132,7 +132,7 @@ class DynamicBalancedRecallWeights(TrainerExtension):
         attrs_to_include: Attribute names to weight; None (the default) means the canonical
             attributes (`irap_data.attrs.get_attrs_to_include`). Attributes with no labelled
             example in the training data are dropped from this set, since neither their
-            priors nor their recalls are defined (e.g. iRAP-Vietnam's seven BH-only
+            priors nor their recalls are defined (e.g. iRAP-Vietnam's eight BH-only
             attributes).
         val_split_prefix: Prefix identifying the validation splits. Ignored when
             `recall_split_names` is given.
@@ -340,6 +340,14 @@ class DynamicBalancedRecallWeights(TrainerExtension):
                 f"The DynamicBalancedRecallWeights state holds {sorted(state_dict)} but no"
                 f" 'attr_to_class_weights', so it predates this version of the extension."
                 f" Start the run from scratch instead of resuming.")
-        self.attr_to_class_weights = state_dict["attr_to_class_weights"]
+        restored_weights = state_dict["attr_to_class_weights"]
+        # Otherwise the attributes without restored weights would be trained unweighted until
+        # the next evaluation, e.g. after a change of the canonical attributes.
+        if self.attr_to_index is not None and restored_weights.keys() != self.attr_to_index.keys():
+            raise ValueError(
+                f"The DynamicBalancedRecallWeights state weights {sorted(restored_weights)},"
+                f" but this run weights {sorted(self.attr_to_index)}. Pass the attributes of"
+                f" the checkpoint as attrs_to_include or start the run from scratch.")
+        self.attr_to_class_weights = restored_weights
         if self.loss is not None:
             self._set_loss_class_weights()

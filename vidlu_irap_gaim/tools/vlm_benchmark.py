@@ -299,7 +299,7 @@ class VLMBenchmark:
         from vidlu_irap_gaim.vlm import StandardResponseScheme
 
         print("[Benchmark] Loading attribute metadata...")
-        data = make_bh_data()
+        data = make_bh_data(use_ncontext_filter=False)
         ref_ds = data["test"]
         self._attr_to_value_to_class_idx = ref_ds.info.attr_to_value_to_class_idx
         self._all_attributes = list(self._attr_to_value_to_class_idx.keys())

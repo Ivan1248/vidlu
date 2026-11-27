@@ -56,7 +56,7 @@ def run(args) -> None:
         dataset_dir=args.dataset_dir,
         metadata_dir=args.metadata_dir,
         context_offsets=args.context_offsets,
-        use_ncontext_filter=not args.no_ncontext_filter,
+        use_ncontext_filter=args.use_ncontext_filter,
     )
     ds = datasets[args.split]
     idx_to_value = build_idx_to_value(ds.info.attr_to_value_to_class_idx)
@@ -148,7 +148,9 @@ def parse_args(argv: Sequence[str] | None = None):
     p.add_argument(
         "--metadata_dir", type=str, default=None, help="Path to IRAP_BIH_METADATA (optional; else from IRAP_HOME)"
     )
-    p.add_argument("--no_ncontext_filter", action="store_true", help="Disable N-context filtering")
+    p.add_argument(
+        "--use_ncontext_filter", action="store_true",
+        help="Restrict splits to the N-context subsets of the original code")
     p.add_argument("--split", choices=("train", "val", "test"), default="val")
     p.add_argument(
         "--context_offsets",

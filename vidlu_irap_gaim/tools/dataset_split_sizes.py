@@ -2,9 +2,10 @@
 Report the number of segments in each split of the iRAP datasets.
 
 Loads each release (iRAP-BH, iRAP-Vietnam) via its factory and prints a table of
-per-split sizes plus per-dataset totals. Sizes reflect the same options used in
-training (e.g. BH's N-context filter is on by default), so the numbers match the
-`n` reported by the metrics. Only metadata is read -- no images are loaded.
+per-split sizes plus per-dataset totals. Sizes reflect the default options of the
+factories (e.g. BH's N-context filter is off by default), so the numbers match the
+`n` reported by the metrics of a run with the default data options. Only metadata is
+read – no images are loaded.
 
 Run as a plain file (not `-m`), so importing the `vidlu_irap_gaim` package, with its model
 imports, is avoided. This script needs only the installed `irap_data`:

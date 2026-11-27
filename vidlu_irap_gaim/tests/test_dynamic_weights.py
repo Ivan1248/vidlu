@@ -261,7 +261,7 @@ def test_a_reset_metric_of_another_split_cannot_drive_the_weights():
 
     trainer.evaluation.epoch_completed.fire("val_a")
     from_val_a = extension.attr_to_class_weights["Attr"].clone()
-    val_a.reset()  # what ProgressMonitor does after reporting the split
+    val_a.reset()  # what the trainer does after evaluating the split
     trainer.evaluation.epoch_completed.fire("val_b")  # not a target split: ignored
 
     assert extension.attr_to_class_weights["Attr"].tolist() == from_val_a.tolist()
@@ -345,6 +345,13 @@ def test_a_pre_fix_checkpoint_is_rejected_rather_than_silently_reused():
     with pytest.raises(KeyError, match="predates"):
         extension.load_state_dict(old_state)
 
+
+def test_a_checkpoint_of_other_attributes_is_rejected():
+    data = dict(train=_one_attribute_dataset([0, 0, 0, 1], num_classes=2),
+                val=_one_attribute_dataset([0, 1], num_classes=2))
+    extension, _ = _initialized(data, [_StubMetric({"Attr": ([0, 0], [4, 4])})])
+    with pytest.raises(ValueError, match="this run weights"):
+        extension.load_state_dict({"attr_to_class_weights": {}})
 
 def test_a_loss_without_class_weight_support_raises():
     extension = DynamicBalancedRecallWeights(attrs_to_include=("Attr",))

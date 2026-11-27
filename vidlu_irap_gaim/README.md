@@ -99,21 +99,37 @@ IRAP_HOME=~/data/datasets irap-dataset-stats plot vietnam --split train \
 describes the outputs and options. Pass `--context-offsets 0,-1,-4` to also report the
 segments that a model with these context offsets is trained and evaluated on.
 
-### N-context filtering (default behavior)
+### N-context filtering
 
-`irap_gaim.make_bh_data()` applies an N-context filter by default (`use_ncontext_filter=True`) using precomputed pickle files:
+`make_bh_data` and `make_vlm_bh_data` require `use_ncontext_filter`. With `False`, they use
+all segments that pass the label and context checks, as the evaluation sets of
+`irap_evaluation` do. The original code also applies an N-context filter: it keeps a
+segment only if it and its 10 neighbours on each side are in the split's precomputed pickle file:
 - `$IRAP_HOME/IRAP_BIH_METADATA/seg_to_res/train.pickle`
 - `$IRAP_HOME/IRAP_BIH_METADATA/seg_to_res/val.pickle`
 - `$IRAP_HOME/IRAP_BIH_METADATA/seg_to_res/test.pickle`
 
-To disable this filtering (use all segments that pass label/context checks):
+To reproduce the experiments of Kačan et al. [1], enable the filter:
 
 ```bash
 python scripts/run.py train \
-  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=True)" \
   "id" \
   "..." "..."
 ```
+
+**Experiments with a data string without the argument.** Before irap_data 0.4.0, the filter
+was on by default, so a data string such as `"irap_gaim.make_bh_data()"` loaded the filtered
+data. Such a string raises a `TypeError`. The data string is part of the experiment path,
+but `--pre` is not, so this `--pre` restores the old default for testing, resuming or
+sequential enhancement of such an experiment, without changing its path:
+
+```bash
+--pre "irap_gaim.make_bh_data = irap_gaim.make_bih_data = partial(irap_gaim.make_bh_data, use_ncontext_filter=True)"
+```
+
+For the VLM data strings, replace `irap_gaim.make_vlm_bh_data` and `irap_gaim.make_vlm_bih_data`
+in the same way.
 
 ## Package structure
 
@@ -194,11 +210,11 @@ explicitly.
 
 ### ResNet encoder (Vistas-pretrained backbone)
 
-Deterministic loading + center crop in the dataset, photometric jitter in the trainer.
+Deterministic loading and fitting to 384×288 in the dataset (`frame_fit`, see `irap_data.make_irap_data`), photometric jitter in the trainer.
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.irap_local_rec_trainer" \
@@ -219,7 +235,7 @@ override the trainer's `epoch_count` (and `eval_count`, so the per-epoch validat
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=True)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.irap_local_rec_trainer,epoch_count=15,eval_count=15" \
@@ -242,7 +258,7 @@ so it ends at the paper's final LR rather than matching `train_local_rec_paper_e
 
 ```bash
 IRAP_HOME=/path/to/IRAP_HOME python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.dinov2_vit_encoder,variant='dinov2_vitb14',params_dir=dirs.pretrained)" \
   "irap_gaim.irap_local_rec_trainer" \
@@ -257,7 +273,7 @@ ImageNet normalization, read from the checkpoint's own `preprocessor_config.json
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.mae_vit_encoder,variant='facebook/vit-mae-base',params_dir=dirs.pretrained)" \
   "irap_gaim.irap_local_rec_trainer_nofreeze" \
@@ -279,7 +295,7 @@ inputs with the `id` adapter. Requires `peft` (and `bitsandbytes` for 4-bit):
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.Qwen3VLVisionEncoder,model_id='Qwen/Qwen3-VL-8B-Instruct',lora_r=16,load_in_4bit=True)" \
   "irap_gaim.irap_vit_lora" \
@@ -409,7 +425,7 @@ target, and it is the setting where pretrained feature quality matters most. Con
 winner on BH rather than sweeping there.
 
 Note that heavy class imbalance is **not** an argument for freezing the backbone: the trunk
-is shared across all 41 attributes and is trained by every example, so its effective sample
+is shared across all attributes and is trained by every example, so its effective sample
 size is the whole split. Rare classes are a head-and-loss problem — that is what
 `DynamicBalancedRecallWeights` addresses — and freezing the backbone does nothing for them.
 
@@ -417,7 +433,7 @@ Linear probing on SigLIP 2, on BH:
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "irap_gaim.make_bh_data()" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.siglip2_vit_encoder,variant='base-512')" \
   "irap_gaim.irap_vit_linear_probe" \
@@ -505,8 +521,8 @@ fine-tuning; the recipes above come from MAE/DINOv3 instead.
 
 ### iRAP-Vietnam
 
-iRAP-Vietnam shares the same 41-attribute schema (same `attribute_metadata.json`)
-as iRAP-BH, but does not annotate 7 of the attributes (the flow attributes,
+iRAP-Vietnam shares the attribute schema (`attribute_metadata.json`) with
+iRAP-BH, but does not annotate 8 of the 43 canonical attributes (the flow attributes,
 Upgrade cost, Roadworks, Bicycle facility); those columns are the ignore label
 `-1` in every Vietnam target, so the loss skips them per example and the metrics
 report `n=0` for them.
@@ -521,8 +537,8 @@ CUDA_VISIBLE_DEVICES=0 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
   --metrics "irap_gaim.get_irap_metrics(data.train)"
 ```
 
-Pass the loaded training split to `get_irap_metrics(data.train)`; the no-argument
-form silently reloads `make_bh_data()` to resolve the attribute set.
+`get_irap_metrics` takes the dataset whose attributes it evaluates, usually the loaded
+training split, `data.train`.
 
 ## Encoders
 
@@ -554,7 +570,7 @@ The input-adapter positional is `id` for all of them.
 
 ### Metrics
 
-`irap_gaim.get_irap_metrics(...)` builds one `vidlu.metrics.MultiAttributeClassificationMetrics` over the canonical 41-attribute subset: per attribute an `AttributeSpec(index, class_count)`, with the index taken from the schema order of `dataset.info.attr_to_value_to_class_idx`. Attributes the release does not annotate (via `info.attr_to_num_labeled`) are dropped, since they would otherwise score NaN from an empty confusion matrix. The metric itself is generic: any dataset with several categorical properties of one input can use it directly, e.g. `MultiAttributeClassificationMetrics({"gender": (0, 2), "age": (1, 5)}, metrics=("amF1", "aA", "_F1"))`. Accuracy is reported as `aA`, the mean over attributes of the per-attribute accuracies, which is the original `train_local_rec.py` definition (`accuracy_score` per attribute, then `np.mean` over the 41 attributes). The former `acc` pooled all labeled (segment, attribute) pairs instead; the two agree on BH, where every segment is labeled for every attribute, and differ on IRAP-Vietnam, whose attributes have different label counts.
+`irap_gaim.get_irap_metrics(...)` builds one `vidlu.metrics.MultiAttributeClassificationMetrics` over the canonical 43-attribute subset: per attribute an `AttributeSpec(index, class_count)`, with the index taken from the schema order of `dataset.info.attr_to_value_to_class_idx`. Attributes the release does not annotate (via `info.attr_to_num_labeled`) are dropped, since they would otherwise score NaN from an empty confusion matrix. The metric itself is generic: any dataset with several categorical properties of one input can use it directly, e.g. `MultiAttributeClassificationMetrics({"gender": (0, 2), "age": (1, 5)}, metrics=("amF1", "aA", "_F1"))`. Accuracy is reported as `aA`, the mean over attributes of the per-attribute accuracies, which is the original `train_local_rec.py` definition (`accuracy_score` per attribute, then `np.mean` over the 41 attributes). An accuracy pooled over all labeled (segment, attribute) pairs agrees with `aA` on BH, where every segment is labeled for every attribute, and differs on IRAP-Vietnam, whose attributes have different label counts.
 
 ```bash
 --metrics "irap_gaim.get_irap_metrics(data.train)"
@@ -668,7 +684,7 @@ Which data each term comes from:
 - **`inv_freq`** — class occurrence counts pooled over **every** `train*` split, so joint
   training gets the priors of the union rather than of whichever split comes first. The
   ignore label is excluded, not counted as a class. Attributes with no labelled training
-  example (iRAP-Vietnam's seven BH-only ones) are left unweighted rather than given
+  example (iRAP-Vietnam's eight BH-only ones) are left unweighted rather than given
   meaningless weights. The splits used are logged at startup.
 - **`recall`** — the previous epoch's per-class validation recall, read from the metric
   belonging to the split that was just evaluated. By default only the **first** `val*`
@@ -696,7 +712,7 @@ Pass `prefer_real_unlabeled=False` to force the synthetic path even on metadata 
 
 ```bash
 IRAP_HOME=/path/to/IRAP_HOME python scripts/run.py train \
-  "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(), labeled_ratio=0.1)" \
+  "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=False), labeled_ratio=0.1)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.irap_pseudo_label_trainer,train_step=irap_gaim.MultiAttributePseudoLabelStep(pre_trained_teacher='/path/to/checkpoint.pth',conf_thresh=0.8,temperature=1.0)" \
@@ -719,7 +735,7 @@ save_pseudo_labels(result, 'pseudo_labels_fixed.npz')
 ```bash
 # Train on labeled + offline pseudo-labels
 python scripts/run.py train \
-  "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(), labeled_ratio=0.1)" "id" \
+  "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=False), labeled_ratio=0.1)" "id" \
   "irap_gaim.ImageSequenceClassifier,..." \
   "irap_gaim.irap_pseudo_label_offline_trainer" \
   --params "id[backbone]->frame_encoder.resnet:irap_gaim/vistas.pt" \
@@ -776,7 +792,7 @@ dict drives checkpoint selection, so list the Vietnam split first.
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "b = irap_gaim.make_bh_data(); v = irap_gaim.make_vietnam_data(); data = dict(train=b.train.join(v.train, info=v.train.info), val_vn=v.val, val_bh=b.val)" \
+  "b = irap_gaim.make_bh_data(use_ncontext_filter=False); v = irap_gaim.make_vietnam_data(); data = dict(train=b.train.join(v.train, info=v.train.info), val_vn=v.val, val_bh=b.val)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.without_dynamic_weights(irap_gaim.irap_local_rec_trainer)" \
@@ -794,7 +810,7 @@ of its dataset's pass.
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "b = irap_gaim.make_bh_data(); v = irap_gaim.make_vietnam_data(); data = dict(train_bh=b.train, train_vn=v.train, val_vn=v.val, val_bh=b.val)" \
+  "b = irap_gaim.make_bh_data(use_ncontext_filter=False); v = irap_gaim.make_vietnam_data(); data = dict(train_bh=b.train, train_vn=v.train, val_vn=v.val, val_bh=b.val)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train_vn.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train_vn.info.pixel_stats)" \
   "irap_gaim.irap_local_rec_trainer,data_loader_f=irap_gaim.combined_train_loader_f,batch_size=[8,4]" \
@@ -812,7 +828,7 @@ TODO: all available labels should be used, and additional unlabeled Vietnam spli
 
 ```bash
 IRAP_HOME=~/data/datasets/ python scripts/run.py train \
-  "b = irap_gaim.make_bh_data(); v = irap_gaim.make_vietnam_data(); data = dict(train=b.train, train_u=v.train, val_vn=v.val, val_bh=b.val)" \
+  "b = irap_gaim.make_bh_data(use_ncontext_filter=False); v = irap_gaim.make_vietnam_data(); data = dict(train=b.train, train_u=v.train, val_vn=v.val, val_bh=b.val)" \
   "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.irap_semisup_trainer" \
@@ -976,7 +992,7 @@ Response parsing supports multiple formats via `ResponseScheme` subclasses:
 `Qwen3VLClassifier` wraps Qwen3-VL with LoRA adapters for Vidlu training integration:
 
 ```bash
-python scripts/run.py train "irap_gaim.make_vlm_bh_data(detail_level='attr_desc_vals', response_scheme='standard')" "id" "irap_gaim.Qwen3VLClassifier,model_id='Qwen/Qwen3-VL-8B-Instruct',lora_r=64" "irap_gaim.vlm_finetune_trainer"
+python scripts/run.py train "irap_gaim.make_vlm_bh_data(detail_level='attr_desc_vals', response_scheme='standard', use_ncontext_filter=False)" "id" "irap_gaim.Qwen3VLClassifier,model_id='Qwen/Qwen3-VL-8B-Instruct',lora_r=64" "irap_gaim.vlm_finetune_trainer"
 ```
 
 Key design: adapter-only state dict (~100MB vs ~16GB full model), eager loading for optimizer compatibility, 4-bit quantization support.
@@ -988,7 +1004,7 @@ and inherits its tokenization and generation path; it only overrides the load cl
 flash-attn builds at forward), the LoRA targets, and thinking mode.
 
 ```bash
-python scripts/run.py train "irap_gaim.make_vlm_bh_data()" "standardize" "irap_gaim.Qwen35Classifier,lora_r=64" "irap_gaim.qwen35_vlm_finetune_trainer" --metrics "irap_gaim.get_irap_metrics(output_kind='hard')"
+python scripts/run.py train "irap_gaim.make_vlm_bh_data(use_ncontext_filter=False)" "standardize" "irap_gaim.Qwen35Classifier,lora_r=64" "irap_gaim.qwen35_vlm_finetune_trainer" --metrics "irap_gaim.get_irap_metrics(data.train, output_kind='hard')"
 ```
 
 Two things are specific to this architecture:
@@ -1138,7 +1154,7 @@ greedy decoding, same metrics — and both models load through
 quantization and generation path and differ only in the LoRA adapter.
 
 ```bash
-DATA="irap_gaim.make_vlm_bh_data(detail_level='attr_desc_vals', response_scheme='standard')"
+DATA="irap_gaim.make_vlm_bh_data(detail_level='attr_desc_vals', response_scheme='standard', use_ncontext_filter=False)"
 MODEL="irap_gaim.Qwen3VLClassifier,lora_r=64"
 TRAINER="irap_gaim.vlm_finetune_trainer,batch_size=2,eval_batch_size=4"
 PRED=vidlu_irap_gaim.vlm.finetuning.predictor
@@ -1184,7 +1200,7 @@ the same pair, so its runs and VLM runs compare directly.
 
 ```bash
 VIDLU_DETAILED_EVAL=1 IRAP_HOME=/path/to/IRAP_HOME python scripts/run.py test \
-  "irap_gaim.make_bh_data()" "id" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" "id" \
   "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,attention=False,sequence_length=3,encoder_f=partial(irap_gaim.ResNetEncoder,pretrained=False,pixel_stats=data.train.info.pixel_stats)" \
   "irap_gaim.irap_local_rec_trainer" \
   --params "id[backbone]->frame_encoder.resnet:irap_gaim/vistas.pt" \
@@ -1221,7 +1237,7 @@ irap-eval compare $IRAP_HOME/IRAP_Vietnam predictions/*/convnext_seed*.test.pred
 
 ```bash
 python scripts/run.py test \
-  "irap_gaim.make_bh_data()" "id" \
+  "irap_gaim.make_bh_data(use_ncontext_filter=False)" "id" \
   "irap_gaim.ImageSequenceClassifier,..." \
   "irap_gaim.irap_local_rec_trainer" \
   -r best \
@@ -1358,7 +1374,7 @@ For releases that do not use the default `$IRAP_HOME/IRAP_BIH_METADATA` (e.g. IR
 | Symbol | Description |
 |--------|-------------|
 | `make_irap_data(dataset_dir=, metadata_dir=, ...)` | Generic IRAP loader for any release |
-| `make_bh_data(use_ncontext_filter=True, ...)` | Load IRAP-BH (preset over `make_irap_data`). `make_bih_data` is an alias for the commands of earlier runs |
+| `make_bh_data(use_ncontext_filter, ...)` | Load IRAP-BH (preset over `make_irap_data`). `use_ncontext_filter` is required. `True` selects the segments of the original code. `make_bih_data` is an alias for the commands of earlier runs |
 | `make_vietnam_data(...)` | Load IRAP-Vietnam (preset over `make_irap_data`) |
 | `make_irap_data_by_name("bh"\|"vietnam", ...)` | Build a release by name (registry dispatch) |
 | `make_semisup_data(base_data, labeled_ratio=..., ...)` | Semi-supervised split over a base dataset dict |
@@ -1442,7 +1458,7 @@ For releases that do not use the default `$IRAP_HOME/IRAP_BIH_METADATA` (e.g. IR
 | `vlm.Qwen3VLvLLMPredictor` | Zero-shot predictor (vLLM) |
 | `vlm.PromptBuilder` | Prompt builder with configurable detail levels |
 | `vlm.make_response_scheme(name)` | Response scheme factory |
-| `make_vlm_bh_data()` | VLM fine-tuning dataset factory. `make_vlm_bih_data` is an alias for the commands of earlier runs |
+| `make_vlm_bh_data(use_ncontext_filter, ...)` | VLM fine-tuning dataset factory. `make_vlm_bih_data` is an alias for the commands of earlier runs |
 | `VLMClassifierPredictor` | Evaluation of a loaded classifier, pretrained or fine-tuned |
 | `load_finetuned_classifier(checkpoint)` | Load a fine-tuned classifier from a checkpoint, without building an experiment |
 
@@ -1452,13 +1468,10 @@ For releases that do not use the default `$IRAP_HOME/IRAP_BIH_METADATA` (e.g. IR
 |--------|-------------|
 | `export_feats(split, feat_dir)` | Export model features as `.npy` |
 | `vistas_params_spec(...)` | Construct `--params` translation string for Vistas weights |
-| `get_attrs_to_include()` | Canonical 41-attribute subset |
+| `get_attrs_to_include()` | Canonical 43-attribute subset of Kačan et al. (their code uses 41) |
 | `map_attr_names_to_indices(...)` | Map attribute names to dataset indices |
 
 ## Troubleshooting
-
-- **Missing `seg_to_res/*.pickle`**:
-  Either create the pickle files under `IRAP_BIH_METADATA/seg_to_res/`, or disable filtering with `make_bh_data(use_ncontext_filter=False)`.
 
 - **`vistas.pt` not found**:
   Put it at `<VIDLU_PRETRAINED>/irap_gaim/vistas.pt`, or use an absolute path in the `--params` string.

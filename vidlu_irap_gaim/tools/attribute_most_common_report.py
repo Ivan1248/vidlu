@@ -38,7 +38,7 @@ def main():
     args = parser.parse_args()
 
     print("Loading dataset...")
-    datasets = make_bh_data()
+    datasets = make_bh_data(use_ncontext_filter=False)
     dataset = datasets[args.split]
     print(f"Samples: {len(dataset)}")
 

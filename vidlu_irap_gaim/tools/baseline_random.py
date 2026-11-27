@@ -179,7 +179,7 @@ def run_baseline_evaluation(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print("Loading datasets...")
-    datasets = make_bh_data()
+    datasets = make_bh_data(use_ncontext_filter=False)
     train_ds = datasets["train"]
     eval_ds = datasets[split]
 

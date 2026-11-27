@@ -190,6 +190,8 @@ def make_vlm_bh_data(
     attr_to_default_class_idx: dict[str, int] | None = None,
     sparse_default_instruction: SparseDefaultInstruction = "per_attribute",
     upsampling_factor: int = 1,
+    *,
+    use_ncontext_filter: bool,
     **base_data_kwargs,
 ) -> dict[str, VLMIrapDataset]:
     """Factory for VLM-formatted BH datasets.
@@ -213,19 +215,21 @@ def make_vlm_bh_data(
         sparse_default_instruction: For sparse schemes, how to describe defaults
             in the prompt: "per_attribute" (Default: X per attr) or "no_none_not"
             (generic instruction for values starting with No/None/Not).
-        **base_data_kwargs: Keyword arguments of the ``irap_data`` factory, e.g. ``frame_fit``
-            or ``input_dim_rgb`` (see ``irap_data.make_irap_data``).
+        use_ncontext_filter: Whether to keep only the segments of the original code's N-context
+            filter (see ``irap_data.make_bh_data``).
+        **base_data_kwargs: Other keyword arguments of the ``irap_data`` factory, e.g.
+            ``frame_fit`` or ``input_dim_rgb`` (see ``irap_data.make_irap_data``).
 
     Returns:
         Dictionary with "train", "val", "test" VLMIrapDataset instances.
         Optionally includes "val_quick" when val_quick_size is set.
 
     Usage in run.py::
-        "irap_gaim.make_vlm_bh_data()"
-        "irap_gaim.make_vlm_bh_data(response_scheme_name='sparse_indexed')"
-        "irap_gaim.make_vlm_bh_data(detail_level='attr_vals', val_quick_size=100)"
+        "irap_gaim.make_vlm_bh_data(use_ncontext_filter=False)"
+        "irap_gaim.make_vlm_bh_data(response_scheme='sparse_indexed', use_ncontext_filter=False)"
+        "irap_gaim.make_vlm_bh_data(detail_level='attr_vals', val_quick_size=100, use_ncontext_filter=False)"
     """.format(schemes=", ".join(f'"{k}"' for k in sorted(registry)))
-    base_data = make_bh_data(**base_data_kwargs)
+    base_data = make_bh_data(use_ncontext_filter=use_ncontext_filter, **base_data_kwargs)
     return _make_vlm_data(
         base_data,
         response_scheme=response_scheme,
