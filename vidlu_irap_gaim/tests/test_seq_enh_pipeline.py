@@ -304,11 +304,11 @@ def test_a_window_running_backwards_in_time_is_rejected_not_sorted(tmp_path):
         _make_seq_enh_data(inputs, context_offsets=(0, -1, -4))
 
 
-def test_the_target_index_is_where_the_classified_segment_sits(tmp_path):
+def test_the_classified_index_is_where_the_classified_segment_sits(tmp_path):
     inputs = _write_synthetic_seq_enh_inputs(tmp_path)
-    assert _make_seq_enh_data(inputs)["train"].info["target_index"] == 2
+    assert _make_seq_enh_data(inputs)["train"].info["classified_index"] == 2
     assert _make_seq_enh_data(
-        inputs, context_offsets=(-1, 0, 1))["train"].info["target_index"] == 1
+        inputs, context_offsets=(-1, 0, 1))["train"].info["classified_index"] == 1
 
 
 def test_a_window_crossing_a_split_boundary_is_dropped(tmp_path):
@@ -367,7 +367,7 @@ def test_the_label_input_does_not_come_from_the_target_label_map(tmp_path):
     targets_matching_own_input = 0
     for i in range(len(dataset)):
         example = dataset[i]
-        own_label = int(example["data"][dataset.info["target_index"], 0])
+        own_label = int(example["data"][dataset.info["classified_index"], 0])
         targets_matching_own_input += own_label == int(example["target"])
     # A leaked target would match on every single example.
     assert targets_matching_own_input < len(dataset)
@@ -530,7 +530,7 @@ def test_make_lstm_experiment_args():
     assert "n_classes=data.train.info.class_count" in args.model
     assert "input_dim=data.train.info.feat_dim" in args.model
     # Read at the classified segment, which is not the sequence midpoint for every window.
-    assert "middle_index=data.train.info.target_index" in args.model
+    assert "middle_index=data.train.info.classified_index" in args.model
     # The size is in the model string, and with it in the experiment path.
     assert "hidden_dim=16,n_layers=3" in args.model
     assert (args.input_adapter, args.trainer, args.metrics) == (

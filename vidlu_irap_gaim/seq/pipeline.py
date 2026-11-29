@@ -241,7 +241,7 @@ def make_lstm_model_str(lstm_options: LSTMOptions) -> str:
     # midpoint, so the local-context output is read at the classified segment whatever
     # window `context_offsets` describes.
     return (f"irap_gaim.GeneralLSTMModel,n_classes=data.train.info.class_count,"
-            f"middle_index=data.train.info.target_index,"
+            f"middle_index=data.train.info.classified_index,"
             f"hidden_dim={lstm_options.hidden_dim},n_layers={lstm_options.num_layers},"
             f"input_encoders=dict({encoders_str})")
 

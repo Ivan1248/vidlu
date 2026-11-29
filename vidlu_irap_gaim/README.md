@@ -1084,13 +1084,13 @@ The model must support `forward(..., return_features=True)` (the provided `Image
 
 ### Manual sequential enhancement (LSTM smoothing)
 
-`irap_gaim.make_seq_enh_data(...)` builds a per-attribute sequence dataset from the exported outputs and exposes `class_count`, `feat_dim`, `target_index`, `segment_ids` and `targets` on `info`. `irap_gaim.GeneralLSTMModel` expects `input_encoders`, not a raw `input_dim`, and reads its local context at `middle_index`. Pass `info.target_index` rather than relying on the sequence-midpoint default, which is the classified segment only for a symmetric window:
+`irap_gaim.make_seq_enh_data(...)` builds a per-attribute sequence dataset from the exported outputs and exposes `class_count`, `feat_dim`, `classified_index`, `segment_ids` and `targets` on `info`. `irap_gaim.GeneralLSTMModel` expects `input_encoders`, not a raw `input_dim`, and reads its local context at `middle_index`. Pass `info.classified_index` rather than relying on the sequence-midpoint default, which is the classified segment only for a symmetric window:
 
 ```bash
 python scripts/run.py train \
   "irap_gaim.make_seq_enh_data(output_dir='OUTPUTS',attribute=0)" \
   "id" \
-  "irap_gaim.GeneralLSTMModel,n_classes=data.train.info.class_count,middle_index=data.train.info.target_index,input_encoders=dict(feats=irap_gaim.IdentityEncoder(input_dim=data.train.info.feat_dim))" \
+  "irap_gaim.GeneralLSTMModel,n_classes=data.train.info.class_count,middle_index=data.train.info.classified_index,input_encoders=dict(feats=irap_gaim.IdentityEncoder(input_dim=data.train.info.feat_dim))" \
   "irap_gaim.seq_enh_lstm_trainer"
 ```
 

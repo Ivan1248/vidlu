@@ -184,7 +184,7 @@ class SeqEnhDataset(Dataset):
                                    # Where the classified segment sits in the sequence. The
                                    # model reads its local context there, so it is published
                                    # rather than left to be guessed from the sequence length.
-                                   target_index=context_offsets.index(0),
+                                   classified_index=context_offsets.index(0),
                                    # The classified segments and their class indices, in
                                    # example order.
                                    segment_ids=self.segment_ids, targets=self.targets))

@@ -64,7 +64,7 @@ class GeneralLSTMModel(nn.Module):
         bidirectional: If True, uses a bidirectional LSTM.
         middle_index: Position of the classified segment in the input sequence, where the
             local-context output is read. `SeqEnhDataset` publishes it as
-            `info.target_index`. Defaults to the sequence midpoint, which is that position
+            `info.classified_index`. Defaults to the sequence midpoint, which is that position
             only for a window symmetric about the classified segment.
     """
 
