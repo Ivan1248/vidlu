@@ -19,7 +19,7 @@ from pathlib import Path
 
 def _build_segment_entries(dataset, limit: int | None) -> list[dict]:
     """Build the segment list with absolute image paths and context image paths."""
-    context_offsets = dataset.context_offsets  # e.g. [0, -1, -4]
+    context_offsets = dataset.context_offsets  # e.g. (0, -1, -4)
     primary_offset_idx = context_offsets.index(0)
 
     entries = []
@@ -54,19 +54,12 @@ def _render_prompt(
     attrs_to_include: list[str],
     tasks_file_abs: str,
     predictions_file_abs: str,
-    prompt_config_path: Path | None,
+    prompt_config_path: Path | str | None,
 ) -> str:
     """Render the self-contained agent prompt markdown."""
-    from vidlu_irap_gaim.vlm.prompts import PromptBuilder
+    from vidlu_irap_gaim.vlm.response_scheme import build_prompt_builder
 
-    yaml_path = prompt_config_path or (
-        Path(__file__).parent.parent / "vlm" / "attribute_prompts.yaml"
-    )
-    if yaml_path.exists():
-        builder = PromptBuilder.from_yaml(yaml_path, attr_to_value_to_class_idx)
-    else:
-        builder = PromptBuilder(attr_to_value_to_class_idx)
-
+    builder = build_prompt_builder(attr_to_value_to_class_idx, prompt_config_path)
     preamble, attr_sections = builder.build_attribute_sections(
         attrs_to_include, detail_level="attr_desc_vals"
     )
@@ -204,7 +197,7 @@ def prepare_agent_tasks(
         attrs_to_include=attrs_to_include,
         tasks_file_abs=str(tasks_file.resolve()),
         predictions_file_abs=predictions_abs,
-        prompt_config_path=Path(prompt_config) if prompt_config else None,
+        prompt_config_path=prompt_config,
     )
 
     prompt_file = paths["prompt"]

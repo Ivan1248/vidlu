@@ -36,7 +36,7 @@ from .prompts import DEFAULT_DETAIL_LEVEL, PromptBuilder, DetailLevel
 DEFAULT_RESPONSE_TOKEN_MARGIN = 32
 
 
-def _build_prompt_builder(
+def build_prompt_builder(
     attr_to_value_to_class_idx: dict[str, dict[str, int]],
     prompt_config_path: Path | str | None = None,
 ) -> PromptBuilder:
@@ -726,7 +726,7 @@ def make_response_scheme(
             f"Unknown response scheme name: {name!r}. Available: {available}."
         )
     scheme_cls = registry[name]
-    prompt_builder = _build_prompt_builder(attr_to_value_to_class_idx, prompt_config_path)
+    prompt_builder = build_prompt_builder(attr_to_value_to_class_idx, prompt_config_path)
     if issubclass(scheme_cls, SparseResponseSchemeBase):
         if attr_to_default_class_idx is None:
             raise ValueError(

@@ -17,8 +17,9 @@ def agent_artifact_paths(output_dir: Path | str, dataset_name: str, split: str) 
 
     The single source of truth for the file names shared across the workflow:
     ``prepare`` writes ``tasks`` / ``prompt`` and tells the agent to write
-    ``predictions``; ``evaluate`` reads ``predictions`` back. Keeping the names
-    here means the two halves can never drift.
+    ``predictions``; ``evaluate`` reads ``predictions`` back. Because the names
+    are defined only here, ``prepare`` and ``evaluate`` use the same file names. The ``claude`` runner writes
+    ``predictions`` itself, from its log of calls, ``claude_calls``.
     """
     output_dir = Path(output_dir)
     stem = f"{dataset_name}_{split}"
@@ -26,6 +27,7 @@ def agent_artifact_paths(output_dir: Path | str, dataset_name: str, split: str) 
         "tasks": output_dir / f"agent_tasks_{stem}.json",
         "prompt": output_dir / f"agent_prompt_{stem}.md",
         "predictions": output_dir / f"agent_predictions_{stem}.json",  # agent writes here
+        "claude_calls": output_dir / f"claude_calls_{stem}.jsonl",
     }
 
 

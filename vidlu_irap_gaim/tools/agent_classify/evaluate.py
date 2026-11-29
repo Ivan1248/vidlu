@@ -80,6 +80,7 @@ def evaluate_agent_predictions(
     output_dir: str | Path = "agent_eval_results",
     method_name: str = "agent",
     seed: int | None = None,
+    configuration: dict[str, Any] | None = None,
 ) -> AgentEvaluationResult:
     """Evaluates agent predictions against ground-truth labels.
 
@@ -95,10 +96,14 @@ def evaluate_agent_predictions(
         dataset_name: ``"bh"`` or ``"vietnam"``.
         split: Dataset split to evaluate against.
         output_dir: Where to write ``predictions.json``, ``summary.json`` and the prediction
-            file ``<method>[_seed<seed>].<split>.predictions.parquet``.
+            file ``<method>[_seed<seed>].<split>.predictions.parquet``. The prediction file holds
+            every segment of the split, with an invalid prediction for a segment without a
+            response, so it is written only if the agent responded to the whole split.
         method_name: The method name in the prediction file.
         seed: The model's seed in the prediction file. The file says that the agent was
             not trained on any split.
+        configuration: JSON-compatible entries added to the configuration in the details of the
+            prediction file, which holds ``predictions_source``.
 
     Returns:
         AgentEvaluationResult with evaluation summary.
@@ -129,7 +134,8 @@ def evaluate_agent_predictions(
     print(f"  {len(dataset)} segments in split.")
     prediction_file_spec = make_prediction_file_spec(dataset.info, ie.ModelInfo(
         method_name=method_name, training_splits=(), early_stopping_splits=(), seed=seed,
-        details={"configuration": {"predictions_source": str(predictions_file)}}))
+        details={"configuration": {"predictions_source": str(predictions_file),
+                                   **(configuration or {})}}))
     attrs_order = list(attr_to_value_to_class_idx.keys())
 
     # Two metric sets, one per scoring of an unusable response. Both are reported. Parsed text
@@ -261,12 +267,14 @@ def evaluate_agent_predictions(
     with open(output_dir / "summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    prediction_file_path = write_parsed_predictions(output_dir, prediction_file_spec,
-                                                    segment_to_predictions, attrs_to_include)
-
     print(f"\nResults saved to {output_dir}/")
     print(f"  predictions.json: {len(all_output_predictions)} entries")
     print("  summary.json")
-    print(f"  {prediction_file_path.name} (for irap-eval)")
+    if num_with_predictions == len(dataset):
+        prediction_file_path = write_parsed_predictions(output_dir, prediction_file_spec,
+                                                        segment_to_predictions, attrs_to_include)
+        print(f"  {prediction_file_path.name} (for irap-eval)")
+    else:
+        print("  No prediction file: not every segment of the split has a response.")
 
     return result

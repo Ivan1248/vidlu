@@ -17,11 +17,20 @@ exposes two subcommands:
         --dataset bh --split test \\
         --predictions ./agent_run/agent_predictions_bh_test.json
 
+Alternatively, the ``claude`` subcommand runs Claude Code itself, one ``claude -p`` call per
+segment (see ``claude_cli.py``), without the ``prepare`` step, and evaluates the predictions. It
+writes the prediction file when it has classified the whole split:
+
+    python -m vidlu_irap_gaim.tools.agent_classify claude \\
+        --dataset vietnam --split val --output-dir ./claude_run/ \\
+        --model claude-sonnet-5-5 --frame-size default --effort high --limit 50
+
 Artifact file names are defined once in ``_common.agent_artifact_paths``.
 """
 
 import argparse
 
+from .claude_cli import run_claude_classification
 from .prepare import prepare_agent_tasks
 from .evaluate import evaluate_agent_predictions
 
@@ -48,12 +57,28 @@ def _cmd_prepare(args):
     )
 
 
+def _cmd_claude(args):
+    run_claude_classification(
+        dataset_name=args.dataset,
+        split=args.split,
+        output_dir=args.output_dir,
+        model=args.model,
+        frame_size=args.frame_size,
+        limit=args.limit,
+        num_workers=args.num_workers,
+        effort=args.effort,
+        prompt_config=args.prompt_config,
+        wait_for_reset=args.wait_for_reset,
+    )
+
+
 def _cmd_evaluate(args):
     evaluate_agent_predictions(
         predictions_file=args.predictions,
         dataset_name=args.dataset,
         split=args.split,
         output_dir=args.output_dir,
+        method_name=args.method_name,
     )
 
 
@@ -74,17 +99,40 @@ def main():
                         help="Shared run directory for the tasks, prompt, agent predictions, "
                              "and evaluation results (default: agent_run)")
 
+    # Arguments of the subcommands that build the prompt.
+    prompt = argparse.ArgumentParser(add_help=False)
+    prompt.add_argument("--prompt-config", default=None,
+                        help="Custom attribute_prompts.yaml path "
+                             "(default: vlm/attribute_prompts.yaml)")
+
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_prepare = subparsers.add_parser(
-        "prepare", parents=[common],
+        "prepare", parents=[common, prompt],
         help="Generate the agent task list and prompt")
     p_prepare.add_argument("--limit", type=int, default=None,
                            help="Maximum number of segments to include (default: all)")
-    p_prepare.add_argument("--prompt-config", default=None,
-                           help="Custom attribute_prompts.yaml path "
-                                "(default: vlm/attribute_prompts.yaml)")
     p_prepare.set_defaults(func=_cmd_prepare)
+
+    p_claude = subparsers.add_parser(
+        "claude", parents=[common, prompt],
+        help="Classify with Claude Code (claude -p) and write the agent predictions")
+    p_claude.add_argument("--model", required=True,
+                          help="claude --model value, preferably a full model ID "
+                               "(e.g. claude-sonnet-5-5)")
+    p_claude.add_argument("--frame-size", required=True, choices=["default", "full"],
+                          help="default: the frame the other models get (by default 384x288). "
+                               "full: the source image at full resolution.")
+    p_claude.add_argument("--limit", type=int, default=None,
+                          help="Number of segments, evenly spaced over the split (default: all)")
+    p_claude.add_argument("--num-workers", type=int, default=4,
+                          help="Number of concurrent calls (default: 4)")
+    p_claude.add_argument("--effort", required=True,
+                          help="claude --effort value, e.g. high (see claude --help)")
+    p_claude.add_argument("--wait-for-reset", action="store_true",
+                          help="When the usage limit is reached, wait until it resets and continue "
+                               "(default: stop, and running the command again continues the run)")
+    p_claude.set_defaults(func=_cmd_claude)
 
     p_evaluate = subparsers.add_parser(
         "evaluate", parents=[common],
@@ -92,6 +140,8 @@ def main():
     p_evaluate.add_argument("--predictions", required=True,
                             help="Agent predictions JSON (the file the agent wrote; "
                                  "the prepare step prints its path)")
+    p_evaluate.add_argument("--method-name", default="agent",
+                            help="Method name in the prediction file (default: agent)")
     p_evaluate.set_defaults(func=_cmd_evaluate)
 
     args = parser.parse_args()
