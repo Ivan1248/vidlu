@@ -154,9 +154,9 @@ class SpatialPyramidPooling(nn.Module):
         N = x.shape[0]
 
         levels = []
-        target_size = self.fixed_size if self.fixed_size is not None else x.size()[2:4]
+        feature_map_size = self.fixed_size if self.fixed_size is not None else x.size()[2:4]
 
-        ar = target_size[1] / target_size[0]
+        ar = feature_map_size[1] / feature_map_size[0]
 
         x = self.spp[0].forward(x)
         num = len(self.spp)
@@ -182,7 +182,7 @@ class SpatialPyramidPooling(nn.Module):
 class ResNet(nn.Module):
     def __init__(self, block, layers, *, num_features=128, use_bn=True,
                  spp_grids=(6, 3, 2, 1), spp_square_grid=True, spp_drop_rate=0.0,
-                 target_size=None, output_stride=4,
+                 input_size=None, output_stride=4,
                  **kwargs):
         super().__init__()
         self.inplanes = 64
@@ -192,13 +192,13 @@ class ResNet(nn.Module):
         self.bn1 = nn.BatchNorm2d(64) if self.use_bn else lambda x: x
         self.relu = nn.ReLU(inplace=True)
         self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
-        self.target_size = target_size
+        self.input_size = input_size
 
-        if self.target_size is not None:
-            h, w = target_size
-            target_sizes = [(h // 2 ** i, w // 2 ** i) for i in range(2, 6)]
+        if self.input_size is not None:
+            h, w = input_size
+            feature_map_sizes = [(h // 2 ** i, w // 2 ** i) for i in range(2, 6)]
         else:
-            target_sizes = [None] * 4
+            feature_map_sizes = [None] * 4
 
         self.layer1 = self._make_layer(block, 64, layers[0])
         self.layer2 = self._make_layer(block, 128, layers[1], stride=2)
@@ -220,7 +220,7 @@ class ResNet(nn.Module):
         self.spp = SpatialPyramidPooling(self.inplanes, num_levels, bt_size=bt_size, level_size=level_size,
                                          out_size=num_features, grids=spp_grids, square_grid=True,
                                          bn_momentum=0.01 / 2, use_bn=self.use_bn, drop_rate=spp_drop_rate,
-                                         fixed_size=target_sizes[3])
+                                         fixed_size=feature_map_sizes[3])
 
         self.random_init = [self.spp]
 

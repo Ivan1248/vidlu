@@ -529,43 +529,43 @@ def parse_vlm_response(
         candidates: dict[str, list[tuple[str, object]]] = {}
         for k, v in list(parsed_dict.items()):
             if k in attrs_to_include:
-                target = k
+                attr_name = k
             else:
-                target = _match_attr_name(k, attrs_to_include)
-                if target is None:
+                attr_name = _match_attr_name(k, attrs_to_include)
+                if attr_name is None:
                     continue  # ignore unknown/unmappable keys
-            candidates.setdefault(target, []).append((k, v))
+            candidates.setdefault(attr_name, []).append((k, v))
 
         remapped: dict[str, object] = {}
-        for target, items in candidates.items():
+        for attr_name, items in candidates.items():
             if len(items) == 1:
-                remapped[target] = items[0][1]
+                remapped[attr_name] = items[0][1]
                 continue
 
             # Prefer an exact canonical key if present.
-            exact = [(k, v) for (k, v) in items if k == target]
+            exact = [(k, v) for (k, v) in items if k == attr_name]
             if exact:
                 # If multiple exact keys disagree, fail fast.
                 unique_vals = {json.dumps(v, sort_keys=True) for (_, v) in exact}
                 if len(unique_vals) > 1:
                     raise ValueError(
-                        f"Ambiguous VLM output: multiple identical keys for {target!r} disagree: "
-                        f"{[v for (_, v) in exact]!r}."
+                        f"Ambiguous VLM output: multiple identical keys for {attr_name!r}"
+                        f" disagree: {[v for (_, v) in exact]!r}."
                     )
-                remapped[target] = exact[0][1]
+                remapped[attr_name] = exact[0][1]
                 continue
 
             # Otherwise select the closest key by similarity.
-            target_norm = _normalize_for_match(target)
+            normalized_attr_name = _normalize_for_match(attr_name)
             best_ratio = -1.0
             for k, v in items:
-                ratio = SequenceMatcher(None, _normalize_for_match(k), target_norm).ratio()
+                ratio = SequenceMatcher(None, _normalize_for_match(k), normalized_attr_name).ratio()
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_v = v
 
             # If there are multiple candidates with different values, keep the best match and drop others.
-            remapped[target] = best_v
+            remapped[attr_name] = best_v
 
         parsed_dict = remapped
 

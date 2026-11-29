@@ -252,7 +252,7 @@ class DynamicBalancedRecallWeights(TrainerExtension):
         self.attr_to_class_occurrence_counts: dict[str, torch.Tensor] | None = None
         self.attr_to_class_weights: dict[str, torch.Tensor] | None = None
         self.attr_to_index: dict[str, int] | None = None
-        self.target_split_names: list[str] | None = None
+        self.resolved_recall_split_names: list[str] | None = None
         self.loss = None
         self._trainer = None
         self._split_name_to_metric: dict[str, ConfusionMatricesProvider] = {}
@@ -292,15 +292,15 @@ class DynamicBalancedRecallWeights(TrainerExtension):
         self.attr_to_class_weights = _calculate_attr_to_class_weights(counts)
         self._set_loss_class_weights()
 
-        self.target_split_names = self._get_target_split_names(trainer)
+        self.resolved_recall_split_names = self._resolve_recall_split_names(trainer)
         log.info(f"DynamicBalancedRecallWeights: class priors from"
                  f" {', '.join(f'{n} ({len(ds)})' for n, ds in train_datasets.items())};"
-                 f" recalls from {', '.join(self.target_split_names)}.")
+                 f" recalls from {', '.join(self.resolved_recall_split_names)}.")
 
         @trainer.evaluation.epoch_completed.handler
         def on_evaluation_epoch_completed(state):
             split_name = getattr(state, "split_name", None)
-            if split_name in self.target_split_names:
+            if split_name in self.resolved_recall_split_names:
                 self._update_class_weights(split_name)
 
     def _get_train_datasets(self, trainer) -> dict:
@@ -327,7 +327,7 @@ class DynamicBalancedRecallWeights(TrainerExtension):
                     f" and subset with `IRAPDataset.restrict_to_segments`.")
         return datasets
 
-    def _get_target_split_names(self, trainer) -> list[str]:
+    def _resolve_recall_split_names(self, trainer) -> list[str]:
         """The validation splits whose recalls drive the weight updates."""
         if self.recall_split_names is None:
             return [_get_first_split_name_with_prefix(trainer.data, self.val_split_prefix,
@@ -365,7 +365,7 @@ class DynamicBalancedRecallWeights(TrainerExtension):
                             f" not cover {', '.join(missing)}, which do have training class"
                             f" priors. They are weighted as if perfectly recalled.")
 
-        if split_name == self.target_split_names[0]:
+        if split_name == self.resolved_recall_split_names[0]:
             self._pooled_attr_to_class_stats = {}  # a new epoch's pass over the splits
         for attr, stats in attr_to_class_stats.items():
             pooled = self._pooled_attr_to_class_stats.get(attr)

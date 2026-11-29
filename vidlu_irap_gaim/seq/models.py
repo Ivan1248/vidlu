@@ -54,10 +54,10 @@ class GeneralLSTMModel(nn.Module):
 
     Encodes multi-modal sequence inputs via modular input encoders, processes them through
     a multi-layer LSTM, and aggregates central-frame and sequence hidden representations
-    to classify the target segment.
+    to classify the segment at `middle_index`.
 
     Args:
-        n_classes: Number of output target classes.
+        n_classes: Number of classes of the attribute.
         input_encoders: Mapping of input field names to `InputEncoder` modules.
         hidden_dim: LSTM hidden state dimension per direction.
         n_layers: Number of recurrent layers.
@@ -65,7 +65,7 @@ class GeneralLSTMModel(nn.Module):
         middle_index: Position of the classified segment in the input sequence, where the
             local-context output is read. `SeqEnhDataset` publishes it as
             `info.target_index`. Defaults to the sequence midpoint, which is that position
-            only for a window symmetric about the target.
+            only for a window symmetric about the classified segment.
     """
 
     def __init__(

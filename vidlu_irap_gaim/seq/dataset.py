@@ -152,8 +152,8 @@ class SeqEnhDataset(Dataset):
 
     Returns samples containing:
       - `data`: Input sequence tensor of shape `(sequence_length, feature_dim)` or dict of sources.
-      - `target`: Ground-truth scalar class label for the target segment.
-      - `segment_id`: Target segment identifier string.
+      - `target`: Ground-truth scalar class label of the classified segment.
+      - `segment_id`: Identifier of the classified segment.
     """
 
     subsets = ("train", "val", "test")

@@ -259,12 +259,12 @@ def test_a_reset_metric_of_another_split_cannot_drive_the_weights():
     val_b = _StubMetric({"Attr": ([0, 0], [4, 4])})
     extension, trainer = _initialized(_data_with_two_val_splits(),
                                       dict(val_a=[val_a], val_b=[val_b]))
-    assert extension.target_split_names == ["val_a"]  # only the first, by default
+    assert extension.resolved_recall_split_names == ["val_a"]  # only the first, by default
 
     trainer.evaluation.epoch_completed.fire("val_a")
     from_val_a = extension.attr_to_class_weights["Attr"].clone()
     val_a.reset()  # what the trainer does after evaluating the split
-    trainer.evaluation.epoch_completed.fire("val_b")  # not a target split: ignored
+    trainer.evaluation.epoch_completed.fire("val_b")  # not a recall split: ignored
 
     assert extension.attr_to_class_weights["Attr"].tolist() == from_val_a.tolist()
     assert from_val_a.tolist() == pytest.approx([4 / 3, 4.0])  # recall 0, not the sqrt collapse
