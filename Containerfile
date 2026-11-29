@@ -42,8 +42,16 @@ RUN mv /usr/bin/chromium /usr/bin/chromium-real && \
 # Install Python requirements
 ENV PIP_BREAK_SYSTEM_PACKAGES=1
 
+# Exact versions of all Python packages, from a working image, for every pip install below. Without them,
+# a build without cache got packages that do not work together (e.g. vllm pulled torch for CUDA 13, and
+# flash-attn then failed to build against the CUDA 12.8 toolkit of the base image).
+COPY container-constraints.txt /container-constraints.txt
+ENV PIP_CONSTRAINT=/container-constraints.txt
+
 COPY requirements.txt .
-RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# An extra index, because the constraints also pin torch's dependencies, which the PyTorch index does not
+# all have. The constraint torch==...+cu128 still selects the CUDA 12.8 build.
+RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir torch torchvision --extra-index-url https://download.pytorch.org/whl/cu128
 RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir -r requirements.txt
 RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir pudb
 
@@ -96,9 +104,10 @@ RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir pandas openpyxl xl
 RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir wandb
 
 # IRAP datasets and evaluation of saved predictions, from irap-tools.
-# The ADD fetches the latest commit's metadata, so the pip install below re-runs only when irap-tools changes.
-ADD https://api.github.com/repos/Ivan1248/irap-tools/commits/HEAD /tmp/irap-tools-head.json
-RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir "irap-data[torch] @ git+https://github.com/Ivan1248/irap-tools#subdirectory=packages/irap_data" "irap-evaluation[xlsx] @ git+https://github.com/Ivan1248/irap-tools#subdirectory=packages/irap_evaluation"
+# Pinned to a commit, because scripts/podman.sh rebuilds the image at every start: a push to irap-tools
+# would otherwise change the data and evaluation of every new container. Move the pin deliberately.
+# The commit is written in the command itself, so that changing it invalidates the layer cache.
+RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir "irap-data[torch] @ git+https://github.com/Ivan1248/irap-tools@95d5a1f25051d84d9eb8cd80032a1c3c62e6cd29#subdirectory=packages/irap_data" "irap-evaluation[xlsx] @ git+https://github.com/Ivan1248/irap-tools@95d5a1f25051d84d9eb8cd80032a1c3c62e6cd29#subdirectory=packages/irap_evaluation"
 
 #ENV CUDA_HOME=/usr/local/cuda
 #ENV PATH=${CUDA_HOME}/bin:${PATH}
