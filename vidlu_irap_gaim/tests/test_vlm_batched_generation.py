@@ -1,6 +1,6 @@
 """Tests for `_BaseVLMClassifier.generate_batch_for_eval`.
 
-Per-attribute evaluation asks 41 separate questions per image, so generating one
+Per-attribute evaluation asks 43 separate questions per image, so generating one
 row at a time is what makes it expensive: decoding a dozen tokens is
 latency-bound, not compute-bound. Batching is therefore load-bearing, and it is
 also the part most easily wrong in a way that shows up as a *quality* difference

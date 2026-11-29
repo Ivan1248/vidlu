@@ -56,7 +56,7 @@ class VLMSessionResult:
     """One (image, prompt) -> response exchange, and what was parsed out of it.
 
     Kept per session rather than concatenated because per-attribute evaluation
-    produces one of these per attribute: with 41 of them, a single joined blob
+    produces one of these per attribute: with 43 of them, a single joined blob
     can no longer tell you which response belonged to which question, which is
     exactly what the analysis needs.
     """
@@ -227,7 +227,7 @@ class BaseVLMPredictor(ABC):
         knows the format and the closed value set and can therefore compute a
         bound no compliant response can exceed – so it scales with the session
         instead of being a guess that is loose for one attribute and too tight
-        for 41.
+        for 43.
         """
         if self.max_response_tokens is not None:
             return self.max_response_tokens

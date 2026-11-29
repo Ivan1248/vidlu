@@ -229,7 +229,7 @@ class VLMEvalStep:
     # knows the format and the (closed) value set per attribute and can therefore
     # compute a bound no compliant response can exceed – see
     # `ResponseScheme.compute_max_response_tokens`.  A hardcoded number here is a guess
-    # about something derivable: 256 was observed cutting a 41-attribute
+    # about something derivable: 256 was observed cutting an all-attribute
     # `standard` response off mid-word at line 37, losing every tail attribute to
     # the class-0 fallback in attribute_predictions_to_one_hot_outputs.
     # Set an int only to override the derived bound deliberately.
@@ -293,7 +293,7 @@ class VLMEvalStep:
             loss = outputs.loss.item()
 
         # 2. Generative prediction for real metrics.  Skipped when
-        # VLM_SKIP_GENERATIVE_EVAL=1 – defer to scripts/eval_vlm_checkpoint.py
+        # VLM_SKIP_GENERATIVE_EVAL=1 – defer to `vlm.finetuning.predictor.run_full_eval`
         # for a one-off post-training pass (per-sample autoregressive decode
         # otherwise dominates eval wall-time).
         if os.environ.get("VLM_SKIP_GENERATIVE_EVAL") == "1":

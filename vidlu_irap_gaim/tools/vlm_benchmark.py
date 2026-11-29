@@ -134,7 +134,7 @@ def get_quick_preset() -> dict[str, SweepConfig]:
         "text": SweepConfig(
             name="text",
             image_sizes=[(336, 336)],  # Fixed
-            num_attributes_list=[3, 10, 20, 41],
+            num_attributes_list=[3, 10, 20, 43],
             max_response_tokens_list=[256],  # Fixed
             num_runs=3,
         ),
@@ -165,7 +165,7 @@ def get_full_preset() -> dict[str, SweepConfig]:
         "text": SweepConfig(
             name="text",
             image_sizes=[(336, 336)],  # Fixed
-            num_attributes_list=[3, 6, 12, 24, 41],
+            num_attributes_list=[3, 6, 12, 24, 43],
             max_response_tokens_list=[256],  # Fixed
             num_runs=5,
         ),
