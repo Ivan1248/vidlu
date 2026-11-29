@@ -707,7 +707,7 @@ class TestSingleAttributeSessions:
 
     def test_response_budget_shrinks_with_the_session(self):
         """The bound is derived from the format and the closed value set, so a
-        one-attribute session must not be given a 41-attribute budget."""
+        one-attribute session must not be given a 43-attribute budget."""
         class _WordTokenizer:
             def encode(self, text, add_special_tokens=False):
                 return text.split()
@@ -1116,6 +1116,38 @@ class TestVLMDatasetConfig:
 
         with pytest.raises(RuntimeError, match="vlm_response_scheme"):
             vlm_config_from_dataset(self._mock_dataset())
+
+
+class TestInputAdapter:
+    """The VLM classifiers ignore the input adapter, and say so unless it is the identity."""
+
+    @staticmethod
+    def _make_adapter(input_adapter_str):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from vidlu.factories import get_input_adapter
+
+        stats = SimpleNamespace(mean=np.full(3, 0.5), std=np.full(3, 0.2))
+        return get_input_adapter(input_adapter_str, data_stats=stats)
+
+    @pytest.mark.parametrize("input_adapter_str", ["id", None])
+    def test_identity_does_not_warn(self, input_adapter_str):
+        import warnings
+
+        from vidlu_irap_gaim.vlm.finetuning.model import Qwen3VLClassifier
+
+        adapter = None if input_adapter_str is None else self._make_adapter(input_adapter_str)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            Qwen3VLClassifier(input_adapter=adapter)
+
+    def test_standardize_warns(self):
+        from vidlu_irap_gaim.vlm.finetuning.model import Qwen3VLClassifier
+
+        with pytest.warns(UserWarning, match="ignores the input adapter"):
+            Qwen3VLClassifier(input_adapter=self._make_adapter("standardize"))
 
 
 if __name__ == "__main__":

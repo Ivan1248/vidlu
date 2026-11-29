@@ -10,6 +10,7 @@ Each classifier:
 
 from typing import Any, Sequence
 import os
+import warnings
 
 import numpy as np
 import torch
@@ -178,9 +179,13 @@ class _BaseVLMClassifier(nn.Module):
             self._DEFAULT_ENABLE_THINKING if enable_thinking is None else enable_thinking
         )
         self.thinking_budget = thinking_budget
-        # Accepted for Vidlu factory compatibility; VLM tokenized inputs must
-        # not be transformed by image-space adapters.
-        self.input_adapter = input_adapter
+        # The parameter exists so that the Vidlu model factory passes the adapter here instead
+        # of installing it as a forward pre-hook, which would apply it to the tokenized inputs.
+        # The images go to the model's processor, which normalizes them itself.
+        if input_adapter is not None and not isinstance(input_adapter, nn.Identity):
+            warnings.warn(
+                f"{type(self).__name__} ignores the input adapter {input_adapter!r}: the images"
+                f" go to the model's processor, which normalizes them. Pass 'id'.")
 
         # Placeholder so Vidlu can detect device before the real model loads.
         self._dummy = nn.Parameter(torch.zeros(1), requires_grad=False)
