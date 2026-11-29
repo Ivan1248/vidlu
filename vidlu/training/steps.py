@@ -80,14 +80,25 @@ class BaseStep:
 
 
 # Supervised
+def _concatenate_batch_field(fields):
+    """Concatenates one field of zipped batches along the batch dimension.
+
+    Raises:
+        TypeError: If the field is neither a tensor nor a list.
+    """
+    if isinstance(fields[0], torch.Tensor):
+        return torch.cat(fields, 0)
+    if isinstance(fields[0], list):
+        return sum(fields, [])
+    raise TypeError(f"A field of type {type(fields[0]).__name__} of zipped batches cannot be"
+                    " concatenated. Only tensor and list fields are supported.")
+
+
 @torch.no_grad()
 def _unify_sup_batch(batch):
     if isinstance(batch, BatchTuple):
         warn(f"The batch (BatchTuple instance) consists of {len(batch)} batches.")
-        values = tuple(torch.cat(batches, 0) if isinstance(batches[0], torch.Tensor) else
-                       sum(batches, []) if isinstance(batches[0], list) else
-                       batches / (0 / 0)
-                       for batches in zip(*batch))
+        values = tuple(_concatenate_batch_field(fields) for fields in zip(*batch))
         try:
             return Record(zip(batch[0].keys(), values))
         except AttributeError as e:
