@@ -49,6 +49,16 @@ def _get_param(x, factory_or_value):
     return factory(x.shape, device=x.device)
 
 
+def _create_equivariant_params(x, equivariant_dims, param_defaults):
+    """Returns the parameters in `param_defaults` with their default values, with the shape of `x`
+    except for size 1 in `equivariant_dims`."""
+    shape = list(x.shape)
+    for d in equivariant_dims:
+        shape[d] = 1
+    dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
+    return {k: _get_param(dummy, v['value']) for k, v in param_defaults.items()}
+
+
 def _complete_shape(shape_tail, input_shape):
     return input_shape[:-len(shape_tail)] + tuple(
         b if a is None else a for a, b in zip(shape_tail, input_shape[-len(shape_tail):]))
@@ -289,12 +299,7 @@ class EquivariantPertModel(PertModel):
         self.equivariant_dims = equivariant_dims
 
     def create_default_params(self, x):
-        shape = list(x.shape)
-        for d in self.equivariant_dims:
-            shape[d if d >= 0 else len(x.shape) - d] = 1
-        dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
-        return {k: _get_param(dummy, self.param_defaults[k]['value'])
-                for k, v in self.param_defaults.items()}
+        return _create_equivariant_params(x, self.equivariant_dims, self.param_defaults)
 
 
 class Space2dEquivariantPertModel(PertModel):
@@ -305,12 +310,7 @@ class Space2dEquivariantPertModel(PertModel):
         self.equivariant_dims = equivariant_dims
 
     def create_default_params(self, x):
-        shape = list(x.shape)
-        for d in self.equivariant_dims:
-            shape[d if d >= 0 else len(x.shape) - d] = 1
-        dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
-        return {k: _get_param(dummy, self.param_defaults[k]['value'])
-                for k, v in self.param_defaults.items()}
+        return _create_equivariant_params(x, self.equivariant_dims, self.param_defaults)
 
 
 class SliceEquivariantPertModel(PertModel):
@@ -324,14 +324,8 @@ class SliceEquivariantPertModel(PertModel):
         self.slice = slice if slice is None or isinstance(slice, tuple) else (slice,)
 
     def create_default_params(self, x):
-        if self.slice is not None:
-            x = x[self.slice]
-        shape = list(x.shape)
-        for d in self.equivariant_dims:
-            shape[d if d >= 0 else len(x.shape) - d] = 1
-        dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
-        return {k: _get_param(dummy, self.param_defaults[k]['value'])
-                for k, v in self.param_defaults.items()}
+        return _create_equivariant_params(x if self.slice is None else x[self.slice],
+                                          self.equivariant_dims, self.param_defaults)
 
 
 def apply_batch_slice(pmodel, slice_):
@@ -356,11 +350,11 @@ def call_on_batch_slice(pmodel, x, slice_):
 class AlterGamma(Space2dEquivariantPertModel):
     # domain = (vdt.Image,)
     param_defaults = dict(gamma=dict(value=1., bounds=[0, 500]))
-    eps = 1e-8
+    eps = 1e-8  # lower bound of the base, so that the gradient with respect to it stays finite
 
     def forward_single(self, x):
         if isinstance(x, dt.Image):
-            return x.mul_(1 - 2 * self.eps).add_(self.eps).pow(self.gamma)
+            return x.clamp_min(self.eps).pow(self.gamma)
         elif isinstance(x, (dt.SegMap, dt.ClassLabelLike)):
             return x
         else:

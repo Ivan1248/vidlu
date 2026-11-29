@@ -1,6 +1,8 @@
 import torch
 import torch.nn.functional as F
 
+from . import batch
+
 
 # Conversion from RGB
 
@@ -30,10 +32,10 @@ def rgb_to_hsv(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): RGB image.
+        im (torch.Tensor): RGB images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: HSV image.
+        torch.Tensor: HSV images with the shape of `im`.
     """
     H, C, M, m = _rgb_to_hcmm(im)
     S = C / torch.where(M == 0, M.new_tensor(1.), M)
@@ -46,17 +48,17 @@ def rgb_to_hsl(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): RGB image.
+        im (torch.Tensor): RGB images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: HSL image.
+        torch.Tensor: HSL images with the shape of `im`.
     """
 
     H, C, M, m = _rgb_to_hcmm(im)
     L2 = M.add_(m)  # del M
     S = C.div_(torch.where((L2 == 0) | (L2 == 2), C.new_tensor(1.), 1 - (L2 - 1).abs_()))
     L = L2.mul_(0.5)  # del L2
-    return torch.stack([H, S, L], dim=1)
+    return torch.stack([H, S, L], dim=-3)
 
 
 def rgb_to_hsi(im):
@@ -65,24 +67,34 @@ def rgb_to_hsi(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): RGB image.
+        im (torch.Tensor): RGB images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: HSI image.
+        torch.Tensor: HSI images with the shape of `im`.
     """
 
     H, C, M, m = _rgb_to_hcmm(im)
-    I = im.mean(1)
+    I = im.mean(-3)
     S = torch.where(I == 0, I.new_tensor(0.), 1 - m.div_(I))
-    return torch.stack([H, S, I], dim=1)
+    return torch.stack([H, S, I], dim=-3)
 
 
 def rgb_to_luma(im, rec='709'):
+    r"""Computes the luma of RGB images.
+
+    Args:
+        im (torch.Tensor): RGB images with the shape `(..., 3, H, W)`.
+        rec (str or int): The recommendation that defines the channel weights, Rec. 709 (`'709'`)
+            or Rec. 601 (`'601'`).
+
+    Returns:
+        torch.Tensor: Luma with the shape `(..., H, W)`.
+    """
     rec = str(rec)
     if rec not in ['709', '601']:
         raise ValueError("Only Rec. 601 ('601') and Rec. 709 ('709') are supported,")
-    weights = torch.tensor([.2126, .7152, .0722] if rec == '709' else [.2989, .5870, .1140])
-    return torch.einsum('c, nchw -> nhw', weights, im)
+    weights = im.new_tensor([.2126, .7152, .0722] if rec == '709' else [.2989, .5870, .1140])
+    return torch.einsum('c, ...chw -> ...hw', weights, im)
 
 
 # Conversion to RGB
@@ -98,7 +110,7 @@ def _hcm_to_rgb(h, c, m):
         # Autograd error if mul_ used instead of mul
         return m - F.relu(min_(min_(Hs, 4 - Hs), one), inplace=True).mul(c)
 
-    return torch.stack([f(5), f(3), f(1)], dim=1)
+    return torch.stack([f(5), f(3), f(1)], dim=-3)
 
 
 def hsv_to_rgb(im):
@@ -107,12 +119,12 @@ def hsv_to_rgb(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): HSV image.
+        im (torch.Tensor): HSV images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: RGB image.
+        torch.Tensor: RGB images with the shape of `im`.
     """
-    H, S, V = im[:, 0], im[:, 1], im[:, 2]
+    H, S, V = im.unbind(-3)
     return _hcm_to_rgb(H, c=V * S, m=V)
 
 
@@ -122,12 +134,12 @@ def hsl_to_rgb(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): HSL image.
+        im (torch.Tensor): HSL images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: RGB image.
+        torch.Tensor: RGB images with the shape of `im`.
     """
-    H, S, L = im[:, 0], im[:, 1], im[:, 2]
+    H, S, L = im.unbind(-3)
     C = (1 - (2 * L).sub_(1).abs_()).mul_(S)
     return _hcm_to_rgb(H, C, m=(C * 0.5).add_(L))
 
@@ -138,43 +150,28 @@ def hsi_to_rgb(im):
     All channels are assumed to have values in [0, 1].
 
     Args:
-        im (torch.Tensor): HSi image.
+        im (torch.Tensor): HSI images with the shape `(..., 3, H, W)`.
 
     Returns:
-        torch.Tensor: RGB image.
+        torch.Tensor: RGB images with the shape of `im`.
     """
-    H, S, I = im[:, 0], im[:, 1], im[:, 2]
+    H, S, I = im.unbind(-3)
     C = (I * S).mul_(3).div_(2 - (((6 * H) % 2).sub_(1)).abs())
     m = (1 - S).mul_(I)
     return _hcm_to_rgb(H, C, m=C + m)
 
 
-# might be useful for some other color spaces
-def hsv_to_rgb_slow(im):
-    r"""Converts an HSY image to RGB.
+# Value range
 
-    All channels are assumed to have values in [0, 1].
+def min_max_rescale(im):
+    r"""Rescales each image linearly so that its minimum is 0 and its maximum is 1.
+
+    An image with equal elements becomes all zeros, and an image with a NaN element all NaN.
 
     Args:
-     im (torch.Tensor): HSY image.
+        im (torch.Tensor): Images with the shape `(..., C, H, W)`.
 
     Returns:
-    torch.Tensor: RGB image.
+        torch.Tensor: Rescaled images with the shape of `im`.
     """
-    h, s, v = [im[:, i] for i in range(3)]
-
-    h6 = 6 * h
-    hi = torch.floor(h6)
-    f = h6 - hi
-    p = (1 - s).mul_(v)
-    q = (1 - f * s).mul_(v)
-    t = (1 - (1 - f).mul_(s)).mul_(v)
-
-    out = torch.stack([hi] * 3, dim=-3) % 6
-    triplets = [(v, t, p), (q, v, p), (p, v, t), (p, q, v), (t, p, v), (v, p, q)]
-
-    for i, trip in enumerate(triplets):
-        mask = out == i
-    out[mask] = torch.stack(trip, dim=-3)[mask]
-
-    return out
+    return batch.min_max_rescale(im.reshape(-1, *im.shape[-3:])).view(im.shape)

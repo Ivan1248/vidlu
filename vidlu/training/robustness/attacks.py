@@ -120,6 +120,11 @@ def apply_loss_mask(loss, mask):
     return loss if mask is None else loss * mask
 
 
+def _select_examples(a, index):
+    """Returns the examples of `a` at `index`, or None if `a` is None, e.g. an absent loss mask."""
+    return None if a is None else a[index]
+
+
 @torch.no_grad()
 def _pert_to_pert_model(pert_or_x_pert, x=None):
     pert = pert_or_x_pert - x if x is not None else pert_or_x_pert
@@ -357,7 +362,8 @@ def perturb_iterative(model, x, y, loss_mask, step_count, update, loss, minimize
         model: Forward pass function.
         x: Inputs.
         y: Input labels.
-        loss_mask (BoolTensor): Mask to be multiplied with unreduced loss.
+        loss_mask (BoolTensor, optional): Mask to be multiplied with the unreduced loss. With
+            `None`, the loss is not masked.
         step_count: Number of iterations.
         update (procedure): A `AttackStepUpdate` object defining a single
             perturbation update in an iteration, and optionally a finish
@@ -411,7 +417,8 @@ def perturb_iterative(model, x, y, loss_mask, step_count, update, loss, minimize
                     delta_all[index[is_adv]] = delta[is_adv]
                     is_nonadv = ~is_adv
                     x, y, loss_mask, index, grad, delta = \
-                        (a[is_nonadv] for a in [x, y, loss_mask, index, delta.grad, delta])
+                        (_select_examples(a, is_nonadv)
+                         for a in [x, y, loss_mask, index, delta.grad, delta])
                     del is_nonadv  # free some memory
                     delta.requires_grad_()
                     delta.grad = grad
@@ -508,7 +515,8 @@ def perturb_iterative_with_perturbation_model(
         optim_f: optimizer factory. Optimizers with running stats are not
             supported.
         loss_fn: A loss function that returns one ore more values per input.
-            minimize (bool): Whether the attack should minimize the loss.`
+        loss_mask (optional): Mask to be multiplied with the unreduced loss, e.g. with the shape
+            of the loss. With `None`, the loss is not masked.
         minimize: whether to minimize loss instead of maximizing. Default:
             `False`.
         pert_model: A function returning a perturbation model that has "batch
@@ -542,8 +550,6 @@ def perturb_iterative_with_perturbation_model(
     projection = projection or (lambda _: None)
     stop_on_success = stop_mask is not None
     loss_fn, reg_loss_fn = loss_fn if isinstance(loss_fn, T.Sequence) else (loss_fn, None)
-    if loss_mask is None:
-        loss_mask = x.as_subclass(torch.Tensor).new_tensor(0., dtype=torch.bool).expand(len(x))
     backward_callback = backward_callback or (lambda _: None)
     optim = optim_f(pert_model.parameters()) if step_count > 0 else None  # init
     if stop_on_success:  # support for early stopping (example-wise and location-wise)
@@ -559,17 +565,18 @@ def perturb_iterative_with_perturbation_model(
             if any(len(p) != len(x) for p in pert_model.parameters()):
                 raise RuntimeError("stop_on_success not supported if the pert. model has any"
                                    + "  p such that len(p) != len(x).")
-        if bounds is not None and torch.any(x_p[0] != x_p.clamp(*bounds)):
-            warnings.warn("The perturbation model does not limit input values to clip_bounds.")
+        if bounds is not None and ((x_p < bounds[0]) | (x_p > bounds[1])).any():
+            warnings.warn("The perturbation model does not limit input values to bounds.")
 
         if stop_on_success:
             storage = [x, y, loss_mask]
             (x, x_p), (y, y_p), (loss_mask, loss_mask_p) = [
-                (a[index],) * 2 if a_p is a else (b[index] for b in (a, a_p))
+                (_select_examples(a, index),) * 2 if a_p is a
+                else (_select_examples(b, index) for b in (a, a_p))
                 for a, a_p in [(x, x_p), (y, y_p), (loss_mask, loss_mask_p)]]
 
         with vtu.switch_requires_grad(model, compute_model_grads):
-            out = model(x_p).as_subtype(torch.Tensor)
+            out = model(x_p).as_subclass(torch.Tensor)
             unred_loss = apply_loss_mask(loss_fn(out, y_p), loss_mask_p)
             loss, reg_loss, loss_no_mask = _reduce_losses(
                 unred_loss=unred_loss,
@@ -660,7 +667,6 @@ class PGDUpdate(AttackStepUpdate):
     project: T.Callable = dc.field(init=False)
 
     def __post_init__(self, project_or_p):
-        super().__post_init__()
         self.project = (partial(ops.batch.project_to_p_ball, p=project_or_p)
                         if isinstance(project_or_p, (Number, type(np.inf)))
                         else project_or_p)
@@ -786,7 +792,7 @@ class PGDAttack(OptimizingAttack, EarlyStoppingMixin):
     step_count: int = 40
     rand_init: bool = True
     p: float = np.inf
-    optim_f = partial(vo.ProcessedGradientDescent, process_grad=torch.sign)
+    optim_f: T.Callable = partial(vo.ProcessedGradientDescent, process_grad=torch.sign)
 
     @torch.no_grad()
     def _project_params(self, pmodel: vmi.PertModelBase, x):

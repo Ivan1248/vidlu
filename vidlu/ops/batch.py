@@ -273,7 +273,20 @@ def linear_min_on_p_ball(grad, r, p=2):
 
 
 def min_max_rescale(x, inplace=False):
+    """Rescales each example linearly so that its minimum is 0 and its maximum is 1.
+
+    An example with equal elements becomes all zeros, and an example with a NaN element all NaN.
+
+    Args:
+        x (torch.Tensor): A batch with the examples along the first dimension.
+        inplace (bool): Whether to write the result into `x`.
+
+    Returns:
+        torch.Tensor: The rescaled batch with the shape of `x`.
+    """
     xf: torch.Tensor = x.view(x.shape[0], -1)
     xf = (xf.sub_ if inplace else xf.sub)(xf.min(1, keepdim=True).values)
-    xf /= xf.max(1, keepdim=True).values
+    value_range = xf.max(1, keepdim=True).values
+    # A range of 0 is replaced by 1, so that the gradient stays finite too.
+    xf /= torch.where(value_range == 0, torch.ones_like(value_range), value_range)
     return xf.view(x.shape)

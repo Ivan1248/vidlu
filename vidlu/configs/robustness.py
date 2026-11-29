@@ -26,7 +26,7 @@ channelwise_pgd_attack = partial(attacks.PertModelAttack,
                                  projection=0.1)
 
 pmodel_attack_1 = partial(attacks.PertModelAttack,
-                          pert_model_f=partial(vmi.AlterGamma, (2, 3)),
+                          pert_model_f=partial(vmi.AlterGamma, (-2, -1)),
                           initializer=None,
                           step_size=2 / 255,
                           step_count=10,  # TODO: change
@@ -264,10 +264,13 @@ phw_attack_1 = partial(
 
 
 class BatchRandAugment:
+    """Applies RandAugment to each image of a batch with the shape `(N, C, H, W)`."""
+
     def __init__(self, m, n):
         self.base = vtj.RandAugment(m, n)
 
     def __call__(self, input):
+        vmi.check_image_batch_shape(input, type(self).__name__)
         return torch.stack([self.base((x, None))[0] for x in input])
 
 

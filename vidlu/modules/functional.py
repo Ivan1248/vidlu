@@ -274,7 +274,8 @@ def gaussian_forward_warp_josa(features, flow, sigma=1., normalize=True):
 def shuffle(x, dim):
     if not isinstance(dim, T.Sequence):
         dim = [dim]
-    return x[[torch.randperm(s) if i in dim else np.s_[:] for i, s in enumerate(x.shape)]]
+    dim = [range(x.dim())[d] for d in dim]  # non-negative, IndexError if out of range
+    return x[tuple(torch.randperm(s) if i in dim else np.s_[:] for i, s in enumerate(x.shape))]
 
 
 def qkv(x, Wq, Wk, Wv):

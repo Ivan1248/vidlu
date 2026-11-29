@@ -48,6 +48,16 @@ def _get_param(x, factory_or_value):
     return factory(x.shape, device=x.device)
 
 
+def _create_equivariant_params(x, equivariant_dims, param_defaults):
+    """Returns the parameters in `param_defaults` with their default values, with the shape of `x`
+    except for size 1 in `equivariant_dims`."""
+    shape = list(x.shape)
+    for d in equivariant_dims:
+        shape[d] = 1
+    dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
+    return {k: _get_param(dummy, v['value']) for k, v in param_defaults.items()}
+
+
 def _complete_shape(shape_tail, input_shape):
     return input_shape[:-len(shape_tail)] + tuple(
         b if a is None else a for a, b in zip(shape_tail, input_shape[-len(shape_tail):]))
@@ -217,6 +227,36 @@ class SeqPertModel(PertModelBase, E.ModuleTable):
             return args
 
 
+def check_image_batch_shape(x, receiver_name):
+    """Raises an error if `x` is not a batch of images with the shape `(N, C, H, W)`.
+
+    Args:
+        x (torch.Tensor): The array to check.
+        receiver_name (str): Name of the model or function that requires the shape. The error
+            message starts with it.
+
+    Raises:
+        ValueError: `x` does not have 4 dimensions, e.g. it is a batch of image sequences with the
+            shape `(N, S, C, H, W)`.
+    """
+    if x.dim() != 4:
+        raise ValueError(f"{receiver_name} expects a batch of images with the shape (N, C, H, W),"
+                         f" but the input has the shape {tuple(x.shape)}.")
+
+
+class ImageBatchPertModel(PertModelBase):
+    """A perturbation model whose first input has to be a batch of images `(N, C, H, W)`.
+
+    A call with a first input that has another number of dimensions, e.g. a batch of image
+    sequences with the shape `(N, S, C, H, W)`, raises a `ValueError` before parameters are
+    created. Further inputs, e.g. labels, are not checked.
+    """
+
+    def __call__(self, x, *args, **kwargs):
+        check_image_batch_shape(x, type(self).__name__)
+        return super().__call__(x, *args, **kwargs)
+
+
 class EquivariantPertModel(PertModelBase):
     param_defaults = dict()
 
@@ -225,12 +265,7 @@ class EquivariantPertModel(PertModelBase):
         self.equivariant_dims = equivariant_dims
 
     def create_default_params(self, x):
-        shape = list(x.shape)
-        for d in self.equivariant_dims:
-            shape[d if d >= 0 else len(x.shape) - d] = 1
-        dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
-        return {k: _get_param(dummy, self.param_defaults[k]['value'])
-                for k, v in self.param_defaults.items()}
+        return _create_equivariant_params(x, self.equivariant_dims, self.param_defaults)
 
 
 class SliceEquivariantPertModel(PertModelBase):
@@ -243,14 +278,8 @@ class SliceEquivariantPertModel(PertModelBase):
         self.slice = slice if slice is None or isinstance(slice, tuple) else (slice,)
 
     def create_default_params(self, x):
-        if self.slice is not None:
-            x = x[self.slice]
-        shape = list(x.shape)
-        for d in self.equivariant_dims:
-            shape[d if d >= 0 else len(x.shape) - d] = 1
-        dummy = x.new_zeros(()).expand(shape)  # contains shape, dtype, and device
-        return {k: _get_param(dummy, self.param_defaults[k]['value'])
-                for k, v in self.param_defaults.items()}
+        return _create_equivariant_params(x if self.slice is None else x[self.slice],
+                                          self.equivariant_dims, self.param_defaults)
 
 
 def apply_batch_slice(pmodel, slice_):
@@ -274,10 +303,10 @@ def call_on_batch_slice(pmodel, x, slice_):
 
 class AlterGamma(EquivariantPertModel):
     param_defaults = dict(gamma=dict(value=1., bounds=[0, 500]))
-    eps = 1e-8
+    eps = 1e-8  # lower bound of the base, so that the gradient with respect to it stays finite
 
     def forward(self, x):
-        return x.mul_(1 - 2 * self.eps).add_(self.eps).pow(self.gamma)
+        return x.clamp_min(self.eps).pow(self.gamma)
 
 
 class AlterLogGamma(EquivariantPertModel):
@@ -476,7 +505,7 @@ class TranslationSpatial(PertModelBase):
             inv.translation.set_(-inv.translation)
 
 
-class Warp(PertModelBase):
+class Warp(ImageBatchPertModel):
     param_defaults = dict(flow=dict(value=0., bounds=[-1, 1]))
 
     def __init__(self, mode='bilinear', padding_mode='zeros', align_corners=True):
@@ -490,7 +519,7 @@ class Warp(PertModelBase):
         return vmf.warp(x, self.flow, **self.args)
 
 
-class SmoothWarp(PertModelBase):
+class SmoothWarp(ImageBatchPertModel):
     param_defaults = dict(unsmoothed_flow=dict(value=0., bounds=[-100, 100]))
 
     def __init__(self, mode='bilinear', padding_mode='zeros', align_corners=True,
@@ -569,7 +598,7 @@ def _warp(x, grid, y=None, mask=None, interpolation_mode='bilinear', padding_mod
     return tuple(result)
 
 
-class MorsicTPSWarp(PertModelBase):
+class MorsicTPSWarp(ImageBatchPertModel):
     # directly uses theta, skipping control points.
     # Use BackwardTPSWarp instead.
     param_defaults = dict(theta=dict(value=0., bounds=[-0.5, 0.5]))
@@ -596,7 +625,7 @@ class MorsicTPSWarp(PertModelBase):
                                   'label_interpolation_mode', 'label_padding_mode']})
 
 
-class TPSWarp(PertModelBase):
+class TPSWarp(ImageBatchPertModel):
     param_defaults = dict(offsets=dict(value=0., bounds=[-0.2, 0.2]))
 
     def __init__(self, *, forward: bool, control_grid_shape=(2, 2),
@@ -689,6 +718,9 @@ class CutMix(PertModelBase):
         super().build(x)
 
     def _adapt_mask(self, x, mask):
+        if x.dim() not in (3, 4):
+            raise ValueError(f"{type(self).__name__} expects arrays with the shape (N, C, H, W) or"
+                             f" (N, H, W), but an input has the shape {tuple(x.shape)}.")
         if len(x.shape) == 4:
             mask = mask.view(len(mask), 1, *x.shape[2:])
         return mask.expand(-1, *x.shape[1:])
