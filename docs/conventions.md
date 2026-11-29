@@ -197,9 +197,9 @@ Where this section is silent, follow the [Google developer documentation style g
 
 ### 5.3 Commit messages
 
-Write the subject in the **imperative mood**, as [git-commit](https://git-scm.com/docs/git-commit#_discussion) asks, completing *"if applied, this commit will..."* (`Add`, `Move`, `Fix`, `Upgrade`, `Split`, `Remove`, `Refactor`), not *"if the commit is applied, the code will..."*.
+Write the subject in the **imperative mood**, as [Git's guidelines for submitting patches](https://git-scm.com/docs/SubmittingPatches#imperative-mood) ask, completing *"if applied, this commit will..."*. It reads as an order to the codebase: `Make the loader reject empty files` or `Reject empty files in the loader`, not `Rejects empty files` or `The loader rejects empty files`.
 
-**The verb names what the commit does to the codebase, not what the software does afterwards.**
-- One line, capitalised, no trailing period, and no type prefix (this repository does not use `feat:` / `fix:` tags).
+- Use the most specific verb that fits, e.g. `Add`, `Remove`, `Move`, `Rename`, `Split`, `Fix`, `Require`, `Reject`, `Make … do …`. `Update` fits content brought to a new state (`Update the attribute counts to 43`), not a vague label (`Update metrics.py`).
+- One line, capitalised, no trailing period, and no type prefix (this repository does not use `feat:` / `fix:` tags). A commit that changes only one extension package may start with its name, e.g. `vidlu_irap_gaim: `.
 - A full descriptive clause rather than a terse label: `Replace eager attention fallback with explicit SDPA preference in VLM loader`, not `Attention fixes`.
 - Add a body separated by a blank line for non-trivial changes, explaining what changed and why. Each paragraph is written on one line without hard-wrapping. 
