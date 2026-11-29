@@ -57,7 +57,7 @@ from vidlu_irap_gaim.vlm.scoring import (count_scored_and_invalid_responses,
 # Prompt tokens a batch aims for. Prefill is compute-bound and saturates at a
 # roughly constant *token* count, not a constant number of images, so sizing the
 # batch by tokens keeps the GPU equally busy whether a session asks about one
-# attribute (a short prompt) or 41 (a long one) -- a fixed image count would
+# attribute (a short prompt) or all of them (a long one) – a fixed image count would
 # saturate one and starve the other.
 DEFAULT_BATCH_TOKENS = 16384
 # Cap on images per batch regardless of token budget, bounding the KV cache.

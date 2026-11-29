@@ -351,8 +351,8 @@ def run(
         dataset: Optional custom dataset to run inference on. If provided, `split` is ignored.
             The dataset must have `info.attr_to_value_to_class_idx` for decoding predictions.
             Use `InferenceImageDataset.from_folder()` for custom images.
-        output_dir: Where to save results. Defaults to experiment_dir/inference_output, followed
-            by '_best' if the best checkpoint was loaded (`run.py -r best`).
+        output_dir: Where to save results. Defaults to experiment_dir/inference_output followed
+            by `get_checkpoint_name_suffix`.
         limit: Maximum number of samples to process, the first ones of the dataset.
         save_images: Whether to save visualization images.
         save_json: Whether to save JSON predictions.

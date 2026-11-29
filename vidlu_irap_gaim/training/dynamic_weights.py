@@ -11,15 +11,15 @@ toward ``sqrt(inverse_frequency)``, while low-recall classes retain the full inv
 """
 
 import logging
-from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from collections.abc import Mapping, Sequence
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 import torch
 from irap_data.attrs import get_attrs_to_include, map_attr_names_to_indices
 from irap_data import compute_class_occurrence_counts
 
-from vidlu.metrics import confusion_matrix_class_stats
+from vidlu.metrics import ClassificationMetrics, confusion_matrix_class_stats
 from vidlu.training import get_training_data
 from vidlu.training.extensions import TrainerExtension
 
@@ -63,61 +63,148 @@ def compute_attr_to_class_occurrence_counts(
             for attr in attrs}
 
 
+def compute_inverse_class_frequencies(class_occurrence_counts: np.ndarray) -> np.ndarray:
+    """Computes the inverse frequency `total / count` of each class.
+
+    Args:
+        class_occurrence_counts: (C,) training occurrence counts of the classes.
+
+    Returns:
+        (C,) float64 inverse frequencies, with `INVERSE_FREQUENCY_FOR_ABSENT_CLASS` for a
+        class without examples.
+    """
+    occurrences = np.asarray(class_occurrence_counts, dtype=np.float64)
+    return np.where(occurrences > 0, occurrences.sum() / np.maximum(occurrences, 1),
+                    INVERSE_FREQUENCY_FOR_ABSENT_CLASS)
+
+
+def compute_class_occurrence_counts_of_targets(
+    target_sequences: Sequence[Sequence[int]], num_classes: int
+) -> np.ndarray:
+    """Counts the class occurrences in the targets of one attribute.
+
+    Args:
+        target_sequences: The class indices of the examples of each dataset. They are pooled.
+        num_classes: Number of classes of the attribute.
+
+    Returns:
+        (C,) int64 occurrence counts.
+
+    Raises:
+        ValueError: If a target is outside `[0, num_classes)`.
+    """
+    targets = np.concatenate([np.asarray(t, dtype=np.int64) for t in target_sequences])
+    if len(targets) > 0 and (targets.min() < 0 or targets.max() >= num_classes):
+        raise ValueError(f"The targets have values in [{targets.min()}, {targets.max()}], outside"
+                         f" the {num_classes} classes of the attribute.")
+    return np.bincount(targets, minlength=num_classes)
+
+
+def compute_balanced_recall_class_weights(
+    class_occurrence_counts: np.ndarray, class_recalls: np.ndarray | None = None
+) -> torch.Tensor:
+    """Calculates the class weights of the dynamic balanced-recall loss for one attribute.
+
+    This corresponds to `calculate_new_class_weights` in the original iRAP GAIM code.
+
+    Args:
+        class_occurrence_counts: (C,) training occurrence counts of the classes.
+        class_recalls: (C,) validation recalls of the classes. `None` before any evaluation
+            has run, in which case the recalls of a random classifier (`1 / C`) are assumed,
+            as in the original.
+
+    Returns:
+        (C,) float32 weights.
+    """
+    inverse_frequencies = compute_inverse_class_frequencies(class_occurrence_counts)
+    num_classes = len(inverse_frequencies)
+    recalls = (np.full(num_classes, 1 / num_classes, dtype=np.float64) if class_recalls is None
+               else np.asarray(class_recalls, dtype=np.float64))
+    weights = inverse_frequencies * (1.0 - recalls) + np.sqrt(inverse_frequencies) * recalls
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+def compute_class_recalls(class_stats: Mapping[str, torch.Tensor]) -> np.ndarray:
+    """Computes per-class recalls from confusion-matrix statistics.
+
+    Args:
+        class_stats: The (C,) counts 'tp' and 'actual' of
+            `vidlu.metrics.confusion_matrix_class_stats`.
+
+    Returns:
+        (C,) float64 recalls. A class with no examples gets recall 1, matching the original's
+        `recall_score(..., zero_division=1)`.
+    """
+    true_positives = class_stats["tp"].cpu().numpy().astype(np.float64)
+    actual = class_stats["actual"].cpu().numpy().astype(np.float64)
+    return np.where(actual == 0, 1.0, true_positives / np.maximum(actual, 1))
+
+
 def _calculate_attr_to_class_weights(
     attr_to_class_occurrence_counts: dict[str, torch.Tensor],
     attr_to_class_recalls: dict[str, np.ndarray] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Calculates class weights for the dynamic balanced-recall loss.
-
-    This corresponds to `calculate_new_class_weights` in the original iRAP GAIM code.
+    """Calculates the class weights of every attribute (see
+    `compute_balanced_recall_class_weights`).
 
     Args:
         attr_to_class_occurrence_counts: Maps an attribute name to its per-class training
             occurrence counts.
         attr_to_class_recalls: Maps an attribute name to its per-class validation recalls.
-            `None` before any evaluation has run, in which case a random classifier's
-            recalls (`1 / num_classes`) are assumed, as in the original. An attribute the
-            validation metric does not cover gets recall 1, the same convention as a class
-            with no validation examples.
+            `None` before any evaluation has run. An attribute the validation metric does not
+            cover gets recall 1, the same convention as a class with no validation examples.
 
     Returns:
         Maps an attribute name to a float32 weight tensor, for every attribute in
         `attr_to_class_occurrence_counts`.
     """
-    attr_to_class_weights = {}
-    for attr, occurrence_counts in attr_to_class_occurrence_counts.items():
-        num_classes = len(occurrence_counts)
+    def get_class_recalls(attr: str, num_classes: int) -> np.ndarray | None:
         if attr_to_class_recalls is None:
-            recalls = np.full(num_classes, 1 / num_classes, dtype=np.float64)
-        else:
-            recalls = np.asarray(attr_to_class_recalls.get(attr, np.ones(num_classes)),
-                                 dtype=np.float64)
+            return None
+        return attr_to_class_recalls.get(attr, np.ones(num_classes))
 
-        occurrences = occurrence_counts.numpy().astype(np.float64)
-        total = occurrences.sum()
-        inverse_frequencies = np.where(occurrences > 0, total / np.maximum(occurrences, 1),
-                                       INVERSE_FREQUENCY_FOR_ABSENT_CLASS)
-        weights = (inverse_frequencies * (1.0 - recalls)
-                   + np.sqrt(inverse_frequencies) * recalls)
-        attr_to_class_weights[attr] = torch.tensor(weights, dtype=torch.float32)
-    return attr_to_class_weights
+    return {attr: compute_balanced_recall_class_weights(
+                counts.numpy(), get_class_recalls(attr, len(counts)))
+            for attr, counts in attr_to_class_occurrence_counts.items()}
 
 
-def _compute_attr_to_class_recalls(
-    attr_to_class_stats: dict[str, dict[str, torch.Tensor]]
-) -> dict[str, np.ndarray]:
-    """Per-class recalls from confusion-matrix statistics.
+def _get_all_train_datasets(trainer_data: Mapping, extension_name: str) -> dict:
+    """Returns the ``train*`` splits of `trainer_data` (`get_training_data`)."""
+    datasets = get_training_data(trainer_data)
+    if not datasets:
+        raise ValueError(f"{extension_name} found no training split in trainer.data (expected a"
+                         f" key starting with 'train'); got {list(trainer_data)}.")
+    return datasets
 
-    A class with no validation examples gets recall 1, matching the original's
-    `recall_score(..., zero_division=1)`.
+
+def _get_first_split_name_with_prefix(trainer_data: Mapping, prefix: str,
+                                      extension_name: str) -> str:
+    """Returns the first split of `trainer_data` whose name starts with `prefix`.
+
+    Only the first: evaluation runs per split, and each split's metric is reset once reported,
+    so reacting to every one would let the last split's (or an already-reset metric's) recalls
+    silently overwrite the rest.
     """
-    attr_to_class_recalls = {}
-    for attr, stats in attr_to_class_stats.items():
-        true_positives = stats["tp"].numpy().astype(np.float64)
-        actual = stats["actual"].numpy().astype(np.float64)
-        attr_to_class_recalls[attr] = np.where(actual == 0, 1.0,
-                                               true_positives / np.maximum(actual, 1))
-    return attr_to_class_recalls
+    name = next((name for name in trainer_data if name.startswith(prefix)), None)
+    if name is None:
+        raise ValueError(f"{extension_name} found no validation split in trainer.data starting"
+                         f" with '{prefix}'; got {list(trainer_data)}.")
+    return name
+
+
+def _get_split_metric(trainer, split_name: str, metric_type: type, extension_name: str):
+    """Returns the first metric of type `metric_type` among the metrics of `split_name`.
+
+    Resolved per split: `trainer.metrics` may be a `{split_name: metrics}` mapping, and asking
+    without the split name would return the first entry's metrics, whose confusion
+    matrix belongs to a different split (and has since been reset).
+    """
+    metric = next((m for m in trainer.get_metrics(split_name) if isinstance(m, metric_type)),
+                  None)
+    if metric is None:
+        raise RuntimeError(f"{extension_name}: no {metric_type.__name__} among the metrics of"
+                           f" split '{split_name}'.")
+    return metric
 
 
 class DynamicBalancedRecallWeights(TrainerExtension):
@@ -219,11 +306,7 @@ class DynamicBalancedRecallWeights(TrainerExtension):
     def _get_train_datasets(self, trainer) -> dict:
         """The training splits the occurrence counts are taken over, validated."""
         if self.train_split_names is None:
-            names = list(get_training_data(trainer.data))
-            if not names:
-                raise ValueError(
-                    "DynamicBalancedRecallWeights found no training split in trainer.data"
-                    f" (expected a key starting with 'train'); got {list(trainer.data)}.")
+            names = list(_get_all_train_datasets(trainer.data, type(self).__name__))
         else:
             names = self.train_split_names
             if missing := [n for n in names if n not in trainer.data]:
@@ -239,23 +322,16 @@ class DynamicBalancedRecallWeights(TrainerExtension):
                     f"Split '{name}' has {len(dataset)} examples but its info describes"
                     f" {num_described}, so class priors computed from it would not match the"
                     f" data the loss sees. This happens when datasets are joined"
-                    f" (`a.join(b, info=b.info)` keeps only one info) or subsetted. Pass the"
-                    f" splits separately instead of joining them.")
+                    f" (`a.join(b, info=b.info)` keeps only one info) or subsetted by indexing,"
+                    f" `permute` or `split`. Pass the splits separately instead of joining them,"
+                    f" and subset with `IRAPDataset.restrict_to_segments`.")
         return datasets
 
     def _get_target_split_names(self, trainer) -> list[str]:
         """The validation splits whose recalls drive the weight updates."""
         if self.recall_split_names is None:
-            matching = [name for name in trainer.data
-                        if name.startswith(self.val_split_prefix)]
-            if not matching:
-                raise ValueError(
-                    "DynamicBalancedRecallWeights found no validation split in trainer.data"
-                    f" starting with '{self.val_split_prefix}'; got {list(trainer.data)}.")
-            # Only the first: evaluation runs per split, and each split's metric is reset
-            # once reported, so reacting to every one would let the last split's (or an
-            # already-reset metric's) recalls silently overwrite the rest.
-            return matching[:1]
+            return [_get_first_split_name_with_prefix(trainer.data, self.val_split_prefix,
+                                                      type(self).__name__)]
 
         if missing := [n for n in self.recall_split_names if n not in trainer.data]:
             raise ValueError(
@@ -264,21 +340,10 @@ class DynamicBalancedRecallWeights(TrainerExtension):
         return list(self.recall_split_names)
 
     def _get_confusion_matrices_provider(self, split_name) -> ConfusionMatricesProvider:
-        """The metric providing the per-attribute confusion matrices for `split_name`.
-
-        Resolved per split: `trainer.metrics` may be a `{split_name: metrics}` mapping, and
-        asking without the split name would always return the first entry's metrics, whose
-        confusion matrix belongs to a different split (and has since been reset).
-        """
+        """Returns the metric providing the per-attribute confusion matrices for `split_name`."""
         if split_name not in self._split_name_to_metric:
-            metric = next((m for m in self._trainer.get_metrics(split_name)
-                           if isinstance(m, ConfusionMatricesProvider)), None)
-            if metric is None:
-                raise RuntimeError(
-                    f"DynamicBalancedRecallWeights: no metric with get_confusion_matrices() for"
-                    f" split '{split_name}'. Ensure MultiAttributeClassificationMetrics is"
-                    f" included in the metrics for it.")
-            self._split_name_to_metric[split_name] = metric
+            self._split_name_to_metric[split_name] = _get_split_metric(
+                self._trainer, split_name, ConfusionMatricesProvider, type(self).__name__)
         return self._split_name_to_metric[split_name]
 
     def _update_class_weights(self, split_name):
@@ -310,7 +375,8 @@ class DynamicBalancedRecallWeights(TrainerExtension):
 
         self.attr_to_class_weights = _calculate_attr_to_class_weights(
             self.attr_to_class_occurrence_counts,
-            _compute_attr_to_class_recalls(self._pooled_attr_to_class_stats))
+            {attr: compute_class_recalls(stats)
+             for attr, stats in self._pooled_attr_to_class_stats.items()})
         self._set_loss_class_weights()
 
     def _set_loss_class_weights(self):
@@ -351,3 +417,93 @@ class DynamicBalancedRecallWeights(TrainerExtension):
         self.attr_to_class_weights = restored_weights
         if self.loss is not None:
             self._set_loss_class_weights()
+
+
+ClassWeighting = Literal["inverse_frequency", "balanced_recall"]
+
+
+class SingleAttributeClassWeights(TrainerExtension):
+    """Weights the cross-entropy of a single-attribute classifier by class.
+
+    The class occurrence counts are those of the targets of all ``train*`` splits.
+
+    Args:
+        weighting: 'inverse_frequency' keeps the weights `compute_inverse_class_frequencies`
+            for the whole training. 'balanced_recall' starts from
+            `compute_balanced_recall_class_weights` without recalls and recomputes the weights
+            after each evaluation of the validation split, from its recalls.
+        val_split_prefix: The first split whose name starts with it provides the recalls.
+
+    Note:
+        Requires datasets whose `info` has `class_count` and `targets` (the class index of
+        each example), a loss with `set_class_weights()`, and for 'balanced_recall' a
+        `ClassificationMetrics` among the metrics of the validation split.
+    """
+
+    def __init__(self, weighting: ClassWeighting, val_split_prefix: str = "val"):
+        if weighting not in ("inverse_frequency", "balanced_recall"):
+            raise ValueError(f"Unknown weighting {weighting!r}; expected 'inverse_frequency' or"
+                             f" 'balanced_recall'.")
+        self.weighting = weighting
+        self.val_split_prefix = val_split_prefix
+        self.class_occurrence_counts: np.ndarray | None = None
+        self.class_weights: torch.Tensor | None = None
+        self.recall_split_name: str | None = None
+        self.loss = None
+        self._trainer = None
+
+    def initialize(self, trainer):
+        if trainer.data is None:
+            raise ValueError("SingleAttributeClassWeights requires trainer.data to be set.")
+        self._trainer = trainer
+        train_datasets = _get_all_train_datasets(trainer.data, type(self).__name__)
+        self.class_occurrence_counts = compute_class_occurrence_counts_of_targets(
+            [dataset.info.targets for dataset in train_datasets.values()],
+            next(iter(train_datasets.values())).info.class_count)
+
+        if not callable(getattr(trainer.loss, "set_class_weights", None)):
+            raise TypeError("SingleAttributeClassWeights requires the configured loss to support"
+                            " set_class_weights().")
+        self.loss = trainer.loss
+        self._set_class_weights(self._compute_class_weights(class_recalls=None))
+
+        if self.weighting == "balanced_recall":
+            self.recall_split_name = _get_first_split_name_with_prefix(
+                trainer.data, self.val_split_prefix, type(self).__name__)
+
+            @trainer.evaluation.epoch_completed.handler
+            def on_evaluation_epoch_completed(state):
+                if getattr(state, "split_name", None) == self.recall_split_name:
+                    self._set_class_weights(self._compute_class_weights(
+                        self._get_class_recalls(self.recall_split_name)))
+
+    def _compute_class_weights(self, class_recalls: np.ndarray | None) -> torch.Tensor:
+        if self.weighting == "inverse_frequency":
+            return torch.tensor(compute_inverse_class_frequencies(self.class_occurrence_counts),
+                                dtype=torch.float32)
+        return compute_balanced_recall_class_weights(self.class_occurrence_counts, class_recalls)
+
+    def _get_class_recalls(self, split_name: str) -> np.ndarray:
+        """Returns the recalls from the just-completed evaluation of `split_name`."""
+        metric = _get_split_metric(self._trainer, split_name, ClassificationMetrics,
+                                   type(self).__name__)
+        return compute_class_recalls(confusion_matrix_class_stats(metric.cm))
+
+    def _set_class_weights(self, class_weights: torch.Tensor) -> None:
+        self.class_weights = class_weights
+        self.loss.set_class_weights(class_weights)
+
+    def state_dict(self) -> dict:
+        # The inverse-frequency weights follow from the data, so only the weights that carry
+        # the recalls of the previous epoch are stored.
+        return {"class_weights": self.class_weights} if self.weighting == "balanced_recall" else {}
+
+    def load_state_dict(self, state_dict: dict):
+        if self.weighting != "balanced_recall":
+            return
+        restored_weights = state_dict["class_weights"]
+        if len(restored_weights) != len(self.class_occurrence_counts):
+            raise ValueError(
+                f"The SingleAttributeClassWeights state has weights for {len(restored_weights)}"
+                f" classes, but the attribute has {len(self.class_occurrence_counts)}.")
+        self._set_class_weights(restored_weights)

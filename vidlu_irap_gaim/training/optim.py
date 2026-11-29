@@ -31,7 +31,8 @@ class EncoderOptimizerMaker(OptimizerMaker):
             Vision Learners*, https://arxiv.org/abs/2111.06377, App. A.1).
         head_lr_multiplier: The attribute heads are randomly initialized, so they are
             trained at ``lr * head_lr_multiplier`` rather than at the backbone's rate.
-        head_weight_decay: Weight decay for the heads. Defaults to `weight_decay`.
+        head_weight_decay: Weight decay for the heads. Defaults to `weight_decay`. The features
+            of missing frames take none (see `ImageSequenceClassifier.head_param_groups`).
 
     Why this is an :class:`~vidlu.optim.utils.OptimizerMaker` subclass: ``Trainer``
     dispatches on that type to pass the *model* instead of ``model.parameters()``, and it
@@ -58,9 +59,8 @@ class EncoderOptimizerMaker(OptimizerMaker):
         model.set_encoder_trainable(self.trainable)
         groups = model.frame_encoder.param_groups(
             lr=self.lr, weight_decay=self.weight_decay, layer_decay=self.layer_decay)
-        groups.append(dict(params=model.head_parameters(),
-                           lr=self.lr * self.head_lr_multiplier,
-                           weight_decay=self.head_weight_decay))
+        groups += model.head_param_groups(lr=self.lr * self.head_lr_multiplier,
+                                          weight_decay=self.head_weight_decay)
         return self.optimizer_f(groups, lr=self.lr, **self.kwargs)
 
     def __repr__(self):

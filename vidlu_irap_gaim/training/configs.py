@@ -4,14 +4,14 @@ import torch
 
 from vidlu.configs.training import TrainerConfig
 from vidlu.modules import losses
-from vidlu.optim.lr_schedulers import CosineLR, WarmupCosineLR
+from vidlu.optim.lr_schedulers import ConstLR, CosineLR, WarmupCosineLR
 from vidlu.training.steps import SupervisedStep, SemisupConsStep
 from vidlu.training.extensions import SemisupVAT
 from vidlu.training.trainers import Trainer
 from vidlu.configs.robustness import ph20_attack, ph3_attack
 
-from vidlu_irap_gaim.losses import MultiAttributeCrossEntropyLoss
-from .dynamic_weights import DynamicBalancedRecallWeights
+from vidlu_irap_gaim.losses import ClassWeightedCrossEntropyLoss, MultiAttributeCrossEntropyLoss
+from .dynamic_weights import DynamicBalancedRecallWeights, SingleAttributeClassWeights
 from .extensions import (
     FreezeThenFinetune,
     MultiAttributeScorePrinter,
@@ -90,6 +90,11 @@ irap_local_rec_trainer_multiscale = TrainerConfig(
 )
 
 
+# Class priors from the labeled `train` split only, not from every `train*` split (the default),
+# which would include the hidden labels of a synthetic `train_u`.
+labeled_dynamic_weights_f = partial(DynamicBalancedRecallWeights, train_split_names=["train"])
+
+
 # Semi-supervised common kwargs
 _semisup_kl_div = None
 
@@ -128,7 +133,7 @@ irap_semisup_trainer = TrainerConfig(
     extension_fs=[
         partial(SemisupVAT, attack_f=partial(ColorJitterAttack, preset=JITTER_STRONG)),
         partial(FreezeThenFinetune, num_frozen_epochs=2),
-        DynamicBalancedRecallWeights,
+        labeled_dynamic_weights_f,
         VisualizationExtension,
         MultiAttributeScorePrinter,
     ],
@@ -148,7 +153,7 @@ irap_semisup_trainer_ph20 = TrainerConfig(
             ),
         ),
         partial(FreezeThenFinetune, num_frozen_epochs=2),
-        DynamicBalancedRecallWeights,
+        labeled_dynamic_weights_f,
         VisualizationExtension,
         MultiAttributeScorePrinter,
     ],
@@ -167,7 +172,7 @@ irap_semisup_trainer_ph3 = TrainerConfig(
             ),
         ),
         partial(FreezeThenFinetune, num_frozen_epochs=2),
-        DynamicBalancedRecallWeights,
+        labeled_dynamic_weights_f,
         VisualizationExtension,
         MultiAttributeScorePrinter,
     ],
@@ -196,7 +201,7 @@ irap_pseudo_label_trainer = TrainerConfig(
     extension_fs=[
         partial(SemisupVAT, attack_f=partial(ColorJitterAttack, preset=JITTER_STRONG)),
         partial(FreezeThenFinetune, num_frozen_epochs=2),
-        DynamicBalancedRecallWeights,
+        labeled_dynamic_weights_f,
         VisualizationExtension,
         MultiAttributeScorePrinter,
     ],
@@ -236,7 +241,7 @@ irap_pseudo_label_offline_trainer = TrainerConfig(
     jitter=make_sequence_color_jitter(),
     extension_fs=[
         partial(FreezeThenFinetune, num_frozen_epochs=2),
-        DynamicBalancedRecallWeights,
+        labeled_dynamic_weights_f,
         VisualizationExtension,
         MultiAttributeScorePrinter,
     ],
@@ -464,9 +469,9 @@ gemma4_vlm_finetune_trainer = TrainerConfig(
     batch_size=2,
     eval_batch_size=1,
     # In-training eval = teacher-forced loss only (set VLM_SKIP_GENERATIVE_EVAL=1).
-    # Generative metric scoring is deferred to scripts/eval_vlm_checkpoint.py
-    # so that the slow per-sample autoregressive decode does not dominate
-    # training wall-clock.  See plan §"Phase 1 — Cheap wins".
+    # Generative metric scoring is deferred to `vlm.finetuning.predictor.run_full_eval`
+    # (`run.py test ... -r best -m ...`), so that the slow per-sample autoregressive decoding
+    # does not dominate the training time.
     eval_count=10,
     extension_fs=[
         MultiAttributeScorePrinter,
@@ -500,6 +505,38 @@ seq_enh_lstm_trainer = TrainerConfig(
     eval_batch_size=512,
     eval_count=10,
     lr_scheduler_f=CosineLR,
+)
+
+# The sequential enhancement of Kačan et al., with class-weighted cross-entropy, a constant
+# learning rate, and an evaluation after every epoch, which ranks the checkpoints and gives the
+# recalls for the balanced-recall weights.
+_seq_enh_lstm_kacan_kwargs = dict(
+    loss=ClassWeightedCrossEntropyLoss(),
+    batch_size=32,
+    lr_scheduler_f=ConstLR,
+)
+
+# As in the code: `seq_enh.py` of https://github.com/mkacan/irap_gaim at commit e8aabad, with
+# fixed inverse-frequency class weights (`balanced_loss`), Adam with learning rate 6e-4 and
+# no weight decay, and 31 epochs.
+seq_enh_lstm_kacan_code_trainer = TrainerConfig(
+    seq_enh_lstm_trainer,
+    partial(SingleAttributeClassWeights, weighting="inverse_frequency"),
+    optimizer_f=partial(torch.optim.Adam, lr=6e-4),
+    epoch_count=31,
+    eval_count=31,
+    **_seq_enh_lstm_kacan_kwargs,
+)
+
+# As in the paper (https://arxiv.org/abs/2211.04165v2): the dynamically weighted cross-entropy
+# of the per-segment model, Adam with learning rate 5e-4 and weight decay 1e-4, and 10 epochs.
+seq_enh_lstm_kacan_paper_trainer = TrainerConfig(
+    seq_enh_lstm_trainer,
+    partial(SingleAttributeClassWeights, weighting="balanced_recall"),
+    optimizer_f=partial(torch.optim.Adam, lr=5e-4, weight_decay=1e-4),
+    epoch_count=10,
+    eval_count=10,
+    **_seq_enh_lstm_kacan_kwargs,
 )
 
 

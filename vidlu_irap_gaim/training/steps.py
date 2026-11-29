@@ -134,7 +134,7 @@ class MultiAttributePseudoLabelStep(SemisupCleanTargetConsStepBase):
     """
     pre_trained_teacher: T.Union[str, os.PathLike, torch.nn.Module] | None = None
     temperature: float = 1.0
-    conf_thresh: float | dict = 0.0
+    conf_thresh: float = 0.0
     eval_mode_teacher: bool = True  # always True for frozen teacher
     _teacher: torch.nn.Module | None = dc.field(default=None, repr=False, compare=False)
 
@@ -163,24 +163,11 @@ class MultiAttributePseudoLabelStep(SemisupCleanTargetConsStepBase):
         return model, self._teacher
 
     def _get_cons_loss_and_output_to_target(self, attack):
-        from vidlu_irap_gaim.training.semisup import get_hard_pseudo_labels, update_adaptive_thresholds
+        from vidlu_irap_gaim.training.semisup import get_hard_pseudo_labels
         loss_cons = MultiAttributeCrossEntropyLoss(ignore_index=-1)
 
-        temperature = self.temperature
-        conf_thresh = self.conf_thresh  # can be float or dict
-        adaptive_thresholds = {}  # track per-attribute adaptive thresholds if conf_thresh is dict
-
         def output_to_target(out_u):
-            nonlocal adaptive_thresholds
-            # Use adaptive thresholds if conf_thresh is a dict; otherwise use fixed value
-            thresh_to_use = adaptive_thresholds if isinstance(conf_thresh, dict) else conf_thresh
-            labels, _ = get_hard_pseudo_labels(out_u, temperature=temperature,
-                                               conf_thresh=thresh_to_use)
-            # Update adaptive thresholds for next iteration if in adaptive mode
-            if isinstance(conf_thresh, dict):
-                adaptive_thresholds = update_adaptive_thresholds(
-                    out_u, adaptive_thresholds, ema_momentum=0.999
-                )
-            return labels
+            return get_hard_pseudo_labels(out_u, temperature=self.temperature,
+                                          conf_thresh=self.conf_thresh)
 
         return loss_cons, output_to_target

@@ -6,6 +6,7 @@ import json
 import irap_evaluation as ie
 import pytest
 import torch
+from irap_data import ContextWindow
 
 from vidlu.data import Dataset
 from vidlu_irap_gaim.tools.vlm_inference import run_evaluation, run_evaluation_on_data_entries
@@ -42,8 +43,8 @@ def dataset_info(tmp_path):
     attr_meta = {"attribute_to_idx": {a: i for i, a in enumerate(ATTR_TO_VALUE_TO_CODE)},
                  "attribute_value_to_irap_number": ATTR_TO_VALUE_TO_CODE}
     (tmp_path / "attribute_metadata.json").write_text(json.dumps(attr_meta), encoding="utf-8")
-    return {"dataset_name": "vietnam", "split": "test", "context_offsets": [0],
-            "metadata_dir": str(tmp_path),
+    return {"dataset_name": "vietnam", "split": "test",
+            "context_window": ContextWindow.required((0,)), "metadata_dir": str(tmp_path),
             "attr_to_value_to_class_idx": ATTR_TO_VALUE_TO_CLASS_IDX,
             "vlm_response_scheme": make_response_scheme("standard", ATTR_TO_VALUE_TO_CLASS_IDX),
             "vlm_attrs_to_include": list(ATTR_TO_VALUE_TO_CODE)}

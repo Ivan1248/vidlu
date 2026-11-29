@@ -19,8 +19,11 @@ from .jitter import (
 from .semisup import (
     multi_attribute_kl_div_ll,
     make_semisup_data,
+    make_labeled_subset_data,
     make_pseudo_labeled_data,
+    get_log_odds_and_predictions,
     get_hard_pseudo_labels,
-    update_adaptive_thresholds,
+    select_above_threshold,
+    select_class_balanced,
     PseudoLabeledDataset,
 )

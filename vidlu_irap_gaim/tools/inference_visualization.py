@@ -26,7 +26,7 @@ if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
 from irap_data.attrs import get_attrs_to_include  # noqa: E402
-from irap_data import make_bh_data  # noqa: E402
+from irap_data import ContextWindow, make_bh_data  # noqa: E402
 from vidlu_irap_gaim.models.classification import ImageSequenceClassifier  # noqa: E402
 from vidlu_irap_gaim.models.encoders.resnet import ResNetEncoder  # noqa: E402
 from vidlu_irap_gaim.tools.vis_utils import save_inference_visualization  # noqa: E402
@@ -55,7 +55,7 @@ def run(args) -> None:
     datasets = make_bh_data(
         dataset_dir=args.dataset_dir,
         metadata_dir=args.metadata_dir,
-        context_offsets=args.context_offsets,
+        context_window=ContextWindow.required(args.context_offsets),
         use_ncontext_filter=args.use_ncontext_filter,
     )
     ds = datasets[args.split]

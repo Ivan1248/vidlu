@@ -1,3 +1,4 @@
+import dataclasses as dc
 import json
 from pathlib import Path
 
@@ -14,6 +15,39 @@ PACKED_INDEX_NAME = "_packed_feats_index.json"
 # Where a logit directory records which columns belong to which attribute, so that the
 # directory describes itself rather than relying on the reader to rebuild the layout.
 ATTRIBUTE_SLICES_NAME = "attribute_slices.json"
+
+# Logits are kept in full precision, so that metrics computed from them equal those of the
+# model's own evaluation.
+LOGIT_DTYPE = np.float32
+LABEL_DTYPE = np.int16
+
+
+@dc.dataclass(frozen=True)
+class SegmentOutputDirs:
+    """Where the per-segment outputs of a base model are stored, as one `<segment_id>.npy`
+    per segment in each directory.
+
+    Attributes:
+        feats: The features.
+        logits: The logits of all attributes, concatenated, with `ATTRIBUTE_SLICES_NAME`.
+        labels: The targets of all attributes, with -1 for no label.
+    """
+
+    feats: Path
+    logits: Path
+    labels: Path
+
+    @property
+    def directories(self) -> tuple[Path, ...]:
+        """The directories of all kinds of outputs."""
+        return dc.astuple(self)
+
+
+def get_segment_output_dirs(output_dir) -> SegmentOutputDirs:
+    """Returns the directories of the outputs under `output_dir`."""
+    output_dir = Path(output_dir)
+    return SegmentOutputDirs(feats=output_dir / "feats", logits=output_dir / "logits",
+                             labels=output_dir / "labels")
 
 # Directories whose packed store this process has verified against the per-segment files.
 # Verifying means globbing tens of thousands of files, and the sequential-enhancement pipeline
@@ -99,44 +133,59 @@ def _dataset_segment_ids(dataset) -> list[str] | None:
     return list(segment_ids)
 
 
-def extract_features(trainer, dataset, out_dir, *, logit_dir=None, dtype: str = "float16",
-                     skip_existing: bool = True, desc: str | None = None) -> dict:
-    """Runs the model over `dataset` and saves its per-segment outputs as `<dir>/<segment_id>.npy`.
+def iter_prepared_model_inputs(trainer, dataset, *, batch_size: int):
+    """Yields `(batch, x)` for the batches of `dataset`, in order: the collated batch, and the
+    model input as the supervised steps of vidlu pass it to the model, on the trainer's device.
 
-    Features go to `out_dir`. When `logit_dir` is given, the per-attribute logits of the
-    same forward pass go there too, concatenated into one vector per segment, with
-    `attribute_slices.json` recording which columns belong to which attribute. The logits
-    are what sequential enhancement consumes as its `labels` and `logits` inputs, and they
-    are already computed here -- discarding them would mean a second pass over the dataset.
+    The model's mode and gradient tracking are left to the caller: a `torch.no_grad()` here
+    would stay in effect in the caller while the generator is suspended.
+    """
+    from vidlu.training.steps import _unify_sup_batch, untag
+
+    data_loader = trainer.get_data_loader(dataset, batch_size=batch_size, shuffle=False,
+                                          drop_last=False)
+    for batch in data_loader:
+        yield batch, untag(_unify_sup_batch(trainer.prepare_batch(batch))[0])
+
+
+def extract_features(trainer, dataset, output_dirs: SegmentOutputDirs, *,
+                     feat_dtype: str = "float16", skip_existing: bool = True,
+                     desc: str | None = None) -> dict:
+    """Runs the model over `dataset` and saves the per-segment outputs and targets to
+    `output_dirs`.
+
+    The targets are saved with the outputs, so that what is trained on them has the labels of
+    `dataset`.
 
     Args:
         trainer: Vidlu trainer instance containing model and data loader configuration.
-        dataset: Dataset yielding samples with model inputs and 'segment_id'.
-        out_dir: Output directory for saved feature `.npy` files.
-        logit_dir: Optional output directory for saved per-attribute logits.
-        dtype: Numerical datatype for saved arrays ('float16' or 'float32').
-        skip_existing: If True, skips segments that already have every requested output.
+        dataset: Dataset yielding examples with model inputs, 'target' (the class indices of
+            all attributes, -1 for no label) and 'segment_id'.
+        output_dirs: Where the features, logits and targets are saved.
+        feat_dtype: Data type of the saved features ('float16' or 'float32'). The logits are
+            `LOGIT_DTYPE` and the targets `LABEL_DTYPE`.
+        skip_existing: If True, skips segments that already have every output.
         desc: Optional progress bar description.
 
     Returns:
         Dictionary with count of saved and skipped segments.
     """
-    if dtype not in ("float16", "float32"):
-        raise ValueError(f"dtype must be 'float16' or 'float32', got {dtype!r}.")
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if logit_dir is not None:
-        logit_dir = Path(logit_dir)
-        logit_dir.mkdir(parents=True, exist_ok=True)
+    if feat_dtype not in ("float16", "float32"):
+        raise ValueError(f"feat_dtype must be 'float16' or 'float32', got {feat_dtype!r}.")
+    directories = output_dirs.directories
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+    # One listing per directory rather than a file query per segment and directory.
+    directory_segment_ids = ([{p.stem for p in directory.glob("*.npy")}
+                              for directory in directories] if skip_existing else [])
 
     def is_complete(sid: str) -> bool:
-        """Whether every requested output already exists for `sid`.
+        """Returns whether every output already existed for `sid`.
 
-        Both are required, so a cache written before logits were exported is
-        re-extracted rather than left half-populated.
+        All are required, so a directory that lacks one kind of output is completed rather
+        than left half-populated.
         """
-        return ((out_dir / f"{sid}.npy").exists()
-                and (logit_dir is None or (logit_dir / f"{sid}.npy").exists()))
+        return all(sid in existing_ids for existing_ids in directory_segment_ids)
 
     num_skipped = 0
     check_per_example = skip_existing  # False once the dataset is prefiltered below
@@ -150,47 +199,45 @@ def extract_features(trainer, dataset, out_dir, *, logit_dir=None, dtype: str = 
         check_per_example = False
 
     # New per-segment files are about to be written, so an existing packed store is stale.
-    for directory in (out_dir, logit_dir):
-        if directory is not None:
-            _verified_pack_dirs.discard(directory.resolve())
+    for directory in directories:
+        _verified_pack_dirs.discard(directory.resolve())
 
     trainer.model.eval()
-    dl = trainer.get_data_loader(dataset, batch_size=trainer.eval_batch_size or 32,
-                                 drop_last=False, shuffle=False)
-
-    from vidlu.training.steps import _unify_sup_batch
-
     progress = tqdm(total=len(dataset), desc=desc, unit="seg", disable=desc is None,
                     smoothing=0.05)
     num_saved = 0
-    attribute_slices_written = False
+    attribute_slices_are_written = False
     with torch.no_grad(), progress:
-        for batch in dl:
-            prepared = trainer.prepare_batch(batch)
-            x = _unify_sup_batch(prepared)[0]
+        for batch, x in iter_prepared_model_inputs(trainer, dataset,
+                                                   batch_size=trainer.eval_batch_size or 32):
             try:
                 per_attribute_logits, feats = trainer.model(x, return_features=True)
             except TypeError as e:
                 raise RuntimeError(
                     "The model must support return_features=True for feature export.") from e
-            feats = feats.detach().cpu().numpy().astype(np.dtype(dtype))
-            logits = None
-            if logit_dir is not None:
-                logits = torch.cat([a.detach().float() for a in per_attribute_logits], dim=1)
-                logits = logits.cpu().numpy().astype(np.dtype(dtype))
-                # Written from the shapes actually saved, so the index cannot describe a
-                # layout other than the one in the files.
-                if not attribute_slices_written:
-                    _write_attribute_slices(logit_dir, per_attribute_logits)
-                    attribute_slices_written = True
+            feats = feats.detach().cpu().numpy().astype(np.dtype(feat_dtype))
+            logits = torch.cat([a.detach().float() for a in per_attribute_logits], dim=1)
+            logits = logits.cpu().numpy().astype(LOGIT_DTYPE)
+            # Written from the shapes actually saved, so the index cannot describe a
+            # layout other than the one in the files.
+            if not attribute_slices_are_written:
+                _write_attribute_slices(output_dirs.logits, per_attribute_logits)
+                attribute_slices_are_written = True
+            labels = torch.as_tensor(batch["target"]).reshape(len(feats), -1).cpu().numpy()
+            if labels.shape[1] != len(per_attribute_logits):
+                raise RuntimeError(
+                    f"The targets have {labels.shape[1]} attributes, but the model has"
+                    f" {len(per_attribute_logits)} heads.")
+            labels = labels.astype(LABEL_DTYPE)
             segment_ids_in_batch = batch["segment_id"]
             for i, sid in enumerate(segment_ids_in_batch):
                 if check_per_example and is_complete(sid):
                     num_skipped += 1
                     continue
-                np.save(out_dir / f"{sid}.npy", feats[i])
-                if logits is not None:
-                    np.save(logit_dir / f"{sid}.npy", logits[i])
+                for directory, array in ((output_dirs.feats, feats),
+                                         (output_dirs.logits, logits),
+                                         (output_dirs.labels, labels)):
+                    np.save(directory / f"{sid}.npy", array[i])
                 num_saved += 1
             progress.update(len(segment_ids_in_batch))
     return dict(saved=num_saved, skipped=num_skipped)
@@ -222,16 +269,15 @@ def read_attribute_slices(logit_dir) -> list[tuple[int, int]]:
         return [(int(start), int(end)) for start, end in json.load(f)]
 
 
-def export_feats(exp, split: str = "train", feat_dir: str = "FEATS/train",
-                 logit_dir: str | None = None, dtype: str = "float16"):
-    """Exports per-segment base-model outputs for a dataset split.
+def export_feats(exp, split: str = "train", output_dir: str = "OUTPUTS",
+                 feat_dtype: str = "float16"):
+    """Exports per-segment base-model outputs and targets for a dataset split.
 
     Args:
         exp: Vidlu experiment instance (`e` in test run mode).
         split: Split name or prefix in `exp.data` to export.
-        feat_dir: Output directory for `<segment_id>.npy` feature files.
-        logit_dir: Optional output directory for the per-attribute logits.
-        dtype: Data type for saved arrays ('float16' or 'float32').
+        output_dir: Directory whose subdirectories `get_segment_output_dirs` names.
+        feat_dtype: Data type of the saved features ('float16' or 'float32').
 
     Returns:
         Dictionary containing output directory and export statistics.
@@ -239,6 +285,6 @@ def export_feats(exp, split: str = "train", feat_dir: str = "FEATS/train",
     dataset = next((ds for name, ds in exp.data.items() if name.startswith(split)), None)
     if dataset is None:
         raise RuntimeError(f"No dataset starting with '{split}' found in experiment data.")
-    result = extract_features(exp.trainer, dataset, feat_dir, logit_dir=logit_dir, dtype=dtype,
-                              desc=f"Extracting outputs ({split})")
-    return dict(saved_to=str(feat_dir), **result)
+    result = extract_features(exp.trainer, dataset, get_segment_output_dirs(output_dir),
+                              feat_dtype=feat_dtype, desc=f"Extracting outputs ({split})")
+    return dict(saved_to=str(output_dir), **result)

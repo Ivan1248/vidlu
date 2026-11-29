@@ -9,9 +9,11 @@ except ModuleNotFoundError as _e:
         " `uv pip install -e <irap-tools>/packages/irap_data[torch]`, or see requirements.txt."
     ) from _e
 
-# Data factories (re-exported so they resolve in factory expressions,
+# Data factories and their arguments (re-exported so they resolve in factory expressions,
 # e.g. "irap_gaim.get_irap_metrics(irap_gaim.make_vietnam_data()['train'])")
 from irap_data import (
+    ContextWindow,
+    InferenceImageDataset,
     make_bh_data,
     make_irap_data,
     make_irap_data_by_name,
@@ -19,7 +21,11 @@ from irap_data import (
 )
 
 # Losses & Metrics
-from .losses import MultiAttributeCrossEntropyLoss, multi_attribute_cross_entropy
+from .losses import (
+    ClassWeightedCrossEntropyLoss,
+    MultiAttributeCrossEntropyLoss,
+    multi_attribute_cross_entropy,
+)
 from vidlu.metrics import MultiAttributeClassificationMetrics, OutputKind
 from .metrics import (
     IRAP_ATTRIBUTE_METRIC_NAMES,
@@ -55,13 +61,20 @@ from .models.pretraining import vistas_params_spec
 
 # Sequential enhancement
 from .seq import (
+    KACAN_CODE_41_SEQ_ENH,
+    KACAN_CODE_SEQ_ENH,
+    KACAN_PAPER_SEQ_ENH,
     GeneralLSTMModel,
     IdentityEncoder,
     LabelEmbeddingEncoder,
+    LSTMOptions,
+    SeqEnhConfiguration,
     export_feats,
     extract_features,
+    extract_seq_enh_outputs,
     make_seq_enh_data,
     train_seq_enh,
+    write_seq_enh_predictions,
 )
 from .training import (
     DynamicBalancedRecallWeights,
@@ -69,6 +82,7 @@ from .training import (
     FreezeThenFinetune,
     MultiAttributePseudoLabelStep,
     MultiScaleSupervisedStep,
+    make_labeled_subset_data,
     make_pseudo_labeled_data,
     make_semisup_data,
     multi_attribute_kl_div_ll,

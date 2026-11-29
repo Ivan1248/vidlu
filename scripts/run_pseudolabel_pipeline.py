@@ -12,15 +12,15 @@ Usage examples:
   # Only supervised phase:
   python run_pseudolabel_pipeline.py --phases supervised
 
-  # Offline mode with custom labeled ratio in data string:
+  # Offline mode with class-balanced pseudo-labels and a custom labeled ratio:
   python run_pseudolabel_pipeline.py \\
-    --data-semisup "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.05)" \\
+    --data-supervised "irap_gaim.make_labeled_subset_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.05)" \\
     --data-offline "irap_gaim.make_pseudo_labeled_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.05,pseudo_labels_path='{pseudo_labels_path}')" \\
-    --mode offline
+    --mode offline --kept-fraction 0.2
 
   # Generalising to another dataset (provide all four run.py args):
   python run_pseudolabel_pipeline.py \\
-    --data-supervised "MyDataset{train,val}" \\
+    --data-supervised "train,unlabeled,val:MyDataset{train,val}:(*d[0].split(100),d[1])" \\
     --data-semisup "train,train_u,val:MyDataset{train,val}:(*d[0].split(100),d[1])" \\
     --input-adapter id \\
     --model "MyModel" \\
@@ -59,12 +59,13 @@ _IRAP_TRAINER_PSEUDOLABEL = (
     ",conf_thresh={conf_thresh}"
     ",temperature={temperature})"
 )
+# {selection} is `conf_thresh=...` or `kept_fraction=...` (see `_get_selection_argument`).
 _IRAP_GENERATE_MODULE = (
     "vidlu_irap_gaim.tools.generate_pseudo_labels"
-    ":run_pipeline,e"
+    ":run_pipeline(e"
     ",output='{pseudo_labels_path}'"
-    ",conf_thresh={conf_thresh}"
-    ",temperature={temperature}"
+    ",{selection}"
+    ",temperature={temperature})"
 )
 
 
@@ -167,16 +168,26 @@ def run_supervised(args) -> None:
     _run(cmd)
 
 
+def _get_selection_argument(args) -> str:
+    """The argument of `generate_pseudo_labels` that selects the pseudo-labels."""
+    if args.kept_fraction is not None:
+        return f"kept_fraction={args.kept_fraction}"
+    return f"conf_thresh={args.conf_thresh}"
+
+
 def run_generate(args, pseudo_labels_path: Path) -> None:
     generate_module = _fill(
         args.generate_module,
         pseudo_labels_path=str(pseudo_labels_path),
+        selection=_get_selection_argument(args),
         conf_thresh=args.conf_thresh,
         temperature=args.temperature,
     )
     pseudo_labels_path.parent.mkdir(parents=True, exist_ok=True)
+    # The teacher's experiment: the data string is part of the experiment ID, so it is the one
+    # the teacher was trained with.
     cmd = [sys.executable, RUN_PY, "test",
-           args.data_semisup, args.input_adapter, args.model, args.trainer_supervised,
+           args.data_supervised, args.input_adapter, args.model, args.trainer_supervised,
            "-d", args.device,
            "-e", f"{args.name}_supervised",
            "-r", "best",
@@ -277,11 +288,15 @@ def main():
 
     # run.py factory string args
     g = parser.add_argument_group("run.py factory strings (mirror run.py positional args)")
-    g.add_argument("--data-supervised", default="irap_gaim.make_bh_data(use_ncontext_filter=False)",
-                   help="Data factory for the supervised phase")
+    g.add_argument("--data-supervised",
+                   default="irap_gaim.make_labeled_subset_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.1)",
+                   help="Data factory for the supervised (teacher) and generate phases:"
+                        " make_labeled_subset_data with the arguments of --data-semisup and"
+                        " --data-offline, so that the teacher trains only on the labeled split"
+                        " and the generate phase labels its 'unlabeled' split")
     g.add_argument("--data-semisup",
                    default="irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.1)",
-                   help="Data factory for generate and on-the-fly train-pseudolabel phases")
+                   help="Data factory for the on-the-fly train-pseudolabel phase")
     g.add_argument("--data-offline",
                    default="irap_gaim.make_pseudo_labeled_data(irap_gaim.make_bh_data(use_ncontext_filter=False),labeled_ratio=0.1,pseudo_labels_path='{pseudo_labels_path}')",
                    help="Data factory for offline train-pseudolabel phase; {pseudo_labels_path} is filled by the script")
@@ -302,12 +317,21 @@ def main():
                    default="irap_gaim.get_irap_metrics(irap_gaim.make_bh_data(use_ncontext_filter=False)['train'])",
                    help="--metrics value passed to run.py (empty string to omit)")
     g.add_argument("--generate-module", default=_IRAP_GENERATE_MODULE,
-                   help="run.py -m value for the generate phase; {pseudo_labels_path}, {conf_thresh}, {temperature} are filled")
+                   help="run.py -m value for the generate phase. {pseudo_labels_path},"
+                        " {selection} (conf_thresh=... or kept_fraction=...), {conf_thresh} and"
+                        " {temperature} are filled")
 
     # Pipeline control
     p = parser.add_argument_group("pipeline control")
-    p.add_argument("--conf-thresh", type=float, default=0.8,
-                   help="Filled into {conf_thresh} placeholder in template strings (default: 0.8)")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--conf-thresh", type=float, default=0.8,
+                           help="Keeps the pseudo-labels whose maximum probability exceeds it."
+                                " Filled into {conf_thresh} in template strings (default:"
+                                " %(default)s)")
+    selection.add_argument("--kept-fraction", type=float, default=None,
+                           help="Keeps the most confident fraction of the pseudo-labels of each"
+                                " attribute and predicted class (class-balanced, see"
+                                " select_class_balanced). Needs --mode offline")
     p.add_argument("--temperature", type=float, default=1.0,
                    help="Filled into {temperature} placeholder in template strings (default: 1.0)")
     p.add_argument("--mode", choices=["onthefly", "offline", "both"], default="onthefly",
@@ -326,6 +350,10 @@ def main():
                    help="Pass -r <value> to supervised and train-pseudolabel subprocesses")
 
     args = parser.parse_args()
+
+    if args.kept_fraction is not None and args.mode != "offline":
+        raise SystemExit("ERROR: --kept-fraction selects the pseudo-labels of the whole unlabeled"
+                         " set, which only the offline mode generates. Use --mode offline.")
 
     # Resolve phases
     if args.phases == ["all"]:

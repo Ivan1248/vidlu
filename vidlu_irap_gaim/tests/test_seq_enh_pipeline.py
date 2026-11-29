@@ -1,10 +1,12 @@
 import json
+import dataclasses as dc
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from irap_data import ContextWindow
 from torch import nn
 
 from vidlu.data import DataLoader, Record
@@ -14,7 +16,18 @@ from vidlu_irap_gaim.metrics import (
     IRAP_ATTRIBUTE_METRIC_NAMES,
     IRAP_IGNORE_MISSING_CLASSES,
     IRAP_MAIN_METRIC,
+    MANUAL_REVIEW_METRIC_KIND,
+    ManualReviewMetrics,
+    compute_irap_attribute_metrics,
+    get_irap_attribute_metric_names,
     get_irap_attribute_metrics,
+)
+from vidlu_irap_gaim.seq.configurations import (
+    KACAN_CODE_41_SEQ_ENH,
+    KACAN_CODE_SEQ_ENH,
+    KACAN_PAPER_SEQ_ENH,
+    LSTMOptions,
+    SeqEnhConfiguration,
 )
 from vidlu_irap_gaim.seq.dataset import (
     FeatDataSource,
@@ -23,21 +36,38 @@ from vidlu_irap_gaim.seq.dataset import (
     PackedSegmentArray,
     SeqEnhDataset,
     make_seq_enh_data,
+    make_seq_enh_prediction_data,
 )
 from vidlu_irap_gaim.seq import feats as seq_feats
-from vidlu_irap_gaim.seq.feats import extract_features, pack_features, read_attribute_slices
+from vidlu_irap_gaim.seq.feats import (
+    extract_features,
+    get_segment_output_dirs,
+    pack_features,
+    read_attribute_slices,
+)
 from vidlu_irap_gaim.seq.models import (
     GeneralLSTMModel,
     IdentityEncoder,
     LabelEmbeddingEncoder,
 )
 from vidlu_irap_gaim.seq.pipeline import (
-    DEFAULT_LSTM_METRICS,
+    LSTM_METRICS,
+    PER_EPOCH_METRICS_FILE_NAME,
+    check_output_datasets_cover_base_datasets,
+    compute_base_metrics_on_segments,
+    get_configured_attribute_indices,
     get_evaluated_attribute_indices,
     get_restored_checkpoint_name,
-    make_feat_cache_dir,
+    get_seq_enh_summary_path,
     make_lstm_experiment_args,
+    make_lstm_model_str,
+    make_output_cache_dir,
+    get_seq_enh_configuration_id,
+    get_seq_enh_context_window,
+    select_epoch_on_test,
     summarize_multi_attribute,
+    train_seq_enh,
+    write_seq_enh_predictions,
     _train_lstm_experiment,
 )
 
@@ -95,49 +125,57 @@ def _make_extraction_setup(num_examples=10):
     return trainer, dataset, segment_ids
 
 
-def test_extract_features_saves_all(tmp_path):
+def test_extract_features_saves_features_logits_and_targets(tmp_path):
     trainer, dataset, segment_ids = _make_extraction_setup()
-    stats = extract_features(trainer, dataset, tmp_path)
+    output_dirs = get_segment_output_dirs(tmp_path)
+    stats = extract_features(trainer, dataset, output_dirs)
     assert stats == dict(saved=len(segment_ids), skipped=0)
     assert trainer.model.num_forward_calls == 3  # ceil(10 / 4)
-    for sid in segment_ids:
-        feats = np.load(tmp_path / f"{sid}.npy")
-        assert feats.dtype == np.float16
-        assert feats.shape == (4,)
+    assert read_attribute_slices(output_dirs.logits) == [(0, 4)]  # `_FeatModel`'s single head
+    for i, sid in enumerate(segment_ids):
+        feats = np.load(output_dirs.feats / f"{sid}.npy")
+        assert (feats.shape, feats.dtype) == ((4,), np.float16)
+        logits = np.load(output_dirs.logits / f"{sid}.npy")
+        assert (logits.shape, logits.dtype) == ((4,), np.float32)
+        labels = np.load(output_dirs.labels / f"{sid}.npy")
+        assert (labels.tolist(), labels.dtype) == ([i % 2], np.int16)
 
 
 def test_extract_features_skips_cached(tmp_path):
     trainer, dataset, segment_ids = _make_extraction_setup()
-    extract_features(trainer, dataset, tmp_path)
+    output_dirs = get_segment_output_dirs(tmp_path)
+    extract_features(trainer, dataset, output_dirs)
     trainer.model.num_forward_calls = 0
 
-    stats = extract_features(trainer, dataset, tmp_path)
+    stats = extract_features(trainer, dataset, output_dirs)
     assert stats == dict(saved=0, skipped=len(segment_ids))
     assert trainer.model.num_forward_calls == 0
 
 
 def test_extract_features_recomputes_only_missing(tmp_path):
     trainer, dataset, segment_ids = _make_extraction_setup()
-    extract_features(trainer, dataset, tmp_path)
+    output_dirs = get_segment_output_dirs(tmp_path)
+    extract_features(trainer, dataset, output_dirs)
     trainer.model.num_forward_calls = 0
 
     for sid in segment_ids[:2]:
-        (tmp_path / f"{sid}.npy").unlink()
-    stats = extract_features(trainer, dataset, tmp_path)
+        (output_dirs.feats / f"{sid}.npy").unlink()
+    stats = extract_features(trainer, dataset, output_dirs)
     assert stats == dict(saved=2, skipped=len(segment_ids) - 2)
     assert trainer.model.num_forward_calls == 1  # 2 missing examples -> one batch
     for sid in segment_ids:
-        assert (tmp_path / f"{sid}.npy").exists()
+        assert (output_dirs.feats / f"{sid}.npy").exists()
 
 
 def test_extract_features_progress_counts_only_uncached_segments(tmp_path, capsys):
     trainer, dataset, segment_ids = _make_extraction_setup()
-    extract_features(trainer, dataset, tmp_path, desc="Extracting")
+    output_dirs = get_segment_output_dirs(tmp_path)
+    extract_features(trainer, dataset, output_dirs, desc="Extracting")
     assert "10/10" in capsys.readouterr().err  # tqdm writes to stderr
 
     for sid in segment_ids[:3]:
-        (tmp_path / f"{sid}.npy").unlink()
-    extract_features(trainer, dataset, tmp_path, desc="Extracting")
+        (output_dirs.feats / f"{sid}.npy").unlink()
+    extract_features(trainer, dataset, output_dirs, desc="Extracting")
     err = capsys.readouterr().err
     assert "Extracting" in err
     assert "3/3" in err  # the 7 cached segments are not counted as work
@@ -145,14 +183,15 @@ def test_extract_features_progress_counts_only_uncached_segments(tmp_path, capsy
 
 def test_extract_features_float32(tmp_path):
     trainer, dataset, segment_ids = _make_extraction_setup(num_examples=2)
-    extract_features(trainer, dataset, tmp_path, dtype="float32")
-    assert np.load(tmp_path / f"{segment_ids[0]}.npy").dtype == np.float32
+    output_dirs = get_segment_output_dirs(tmp_path)
+    extract_features(trainer, dataset, output_dirs, feat_dtype="float32")
+    assert np.load(output_dirs.feats / f"{segment_ids[0]}.npy").dtype == np.float32
 
 
 def test_extract_features_rejects_unknown_dtype(tmp_path):
     trainer, dataset, _ = _make_extraction_setup(num_examples=2)
     with pytest.raises(ValueError):
-        extract_features(trainer, dataset, tmp_path, dtype="int8")
+        extract_features(trainer, dataset, get_segment_output_dirs(tmp_path), feat_dtype="int8")
 
 
 # Model input forms ################################################################################
@@ -176,9 +215,9 @@ def test_lstm_rejects_an_ambiguous_tensor_for_several_encoders():
 
 
 def _make_seq_enh_data(inputs, *, attribute=0, context_offsets=TEST_CONTEXT_OFFSETS, **kwargs):
-    return make_seq_enh_data(feat_dir=inputs.feat_dir, logit_dir=inputs.logit_dir,
-                             attribute=attribute, metadata_dir=inputs.metadata_dir,
-                             context_offsets=context_offsets, **kwargs)
+    return make_seq_enh_data(output_dir=inputs.output_dir, attribute=attribute,
+                             metadata_dir=inputs.metadata_dir, context_offsets=context_offsets,
+                             **kwargs)
 
 
 def test_seq_enh_dataset_input_is_a_tensor_for_a_single_source(tmp_path):
@@ -193,6 +232,17 @@ def test_seq_enh_dataset_input_is_a_tensor_for_a_single_source(tmp_path):
 def test_an_attribute_missing_from_every_coding_table_keeps_the_other_attributes(tmp_path):
     inputs = _write_synthetic_seq_enh_inputs(tmp_path, with_unlabeled_attribute=True)
     assert len(_make_seq_enh_data(inputs)["train"]) > 0
+
+
+def test_the_prediction_dataset_keeps_the_segments_without_a_label(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path, with_unlabeled_attribute=True)
+    dataset = make_seq_enh_prediction_data(
+        output_dir=inputs.output_dir, attribute=2, splits=("val",),
+        context_offsets=TEST_CONTEXT_OFFSETS, metadata_dir=inputs.metadata_dir,
+        input_types=("feats",))["val"]
+    # The same window rule as for training: the first 4 val segments lack a window in val.
+    assert dataset.segment_ids == inputs.segment_ids[44:50]
+    assert dataset.info["targets"] == [-1] * 6
 
 
 def test_an_unlabeled_attribute_reports_why_its_subsets_are_empty(tmp_path):
@@ -212,11 +262,29 @@ def test_a_context_reaching_past_the_road_is_an_error_not_a_wraparound(tmp_path)
         subset="train", data_sources=dataset.data_sources,
         segment_id_list=[dataset.segment_ids[0]], seq_index=dataset.seq_index,
         road_to_seq=dataset.road_to_seq, context_offsets=(-400, -1, 0),
-        target_label_map=dataset.target_label_map,
-        target_attribute_index=dataset.target_attribute_index, class_count=2)
+        targets=[dataset.targets[0]], class_count=2)
 
     with pytest.raises(IndexError, match="outside the road sequence"):
         unguarded.get_example(0)
+
+
+def test_the_targets_are_the_cached_labels_of_the_classified_segments(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    for attribute in (0, 1):
+        dataset = _make_seq_enh_data(inputs, attribute=attribute)["val"]
+        expected = [inputs.segment_id_to_labels[sid][attribute] for sid in dataset.segment_ids]
+        assert dataset.info["segment_ids"] == dataset.segment_ids
+        assert dataset.info["targets"] == expected
+        assert [int(dataset[i]["target"]) for i in range(len(dataset))] == expected
+    # The class count is that of the head that produced the logits.
+    assert _make_seq_enh_data(inputs, attribute=1)["val"].info["class_count"] == 3
+
+
+def test_outputs_of_other_attribute_metadata_are_rejected(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    (inputs.logit_dir / "attribute_slices.json").write_text(json.dumps([[0, 5]]))
+    with pytest.raises(RuntimeError, match="different attribute metadata"):
+        _make_seq_enh_data(inputs)
 
 
 # The smoothing window ############################################################################
@@ -258,6 +326,17 @@ def test_a_window_crossing_a_split_boundary_is_dropped(tmp_path):
     assert set(datasets["val"].segment_ids) == set(inputs.segment_ids[44:50])
 
 
+def test_a_segment_in_several_road_sequences_gets_its_window_from_the_longest(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    segment_ids = inputs.segment_ids
+    # A short road listed after the long one. In it, s045 has no window.
+    (inputs.metadata_dir / "road_id_to_segment_id_sequence.json").write_text(
+        json.dumps(dict(road0=segment_ids, short=segment_ids[45:46])))
+    dataset = _make_seq_enh_data(inputs)["val"]
+    assert dataset.seq_index[segment_ids[45]] == ("road0", 45)
+    assert dataset.segment_ids == segment_ids[44:50]
+
+
 # Sequence inputs are the base model's outputs ####################################################
 
 
@@ -294,31 +373,29 @@ def test_the_label_input_does_not_come_from_the_target_label_map(tmp_path):
     assert targets_matching_own_input < len(dataset)
 
 
-def test_logits_are_extracted_alongside_features(tmp_path):
+def test_a_cache_without_one_kind_of_output_is_completed_rather_than_reused(tmp_path):
+    """`skip_existing` keyed on the features alone would leave the other outputs missing."""
     trainer, dataset, segment_ids = _make_extraction_setup()
-    feat_dir, logit_dir = tmp_path / "feats", tmp_path / "logits"
-
-    stats = extract_features(trainer, dataset, feat_dir, logit_dir=logit_dir)
-
-    assert stats == dict(saved=len(segment_ids), skipped=0)
-    assert trainer.model.num_forward_calls == 3  # one pass, not one per output kind
-    assert read_attribute_slices(logit_dir) == [(0, 4)]  # `_FeatModel`'s single head
-    for sid in segment_ids:
-        assert np.load(logit_dir / f"{sid}.npy").shape == (4,)
-
-
-def test_a_feature_only_cache_is_completed_rather_than_reused(tmp_path):
-    """`skip_existing` keyed on the features alone would leave the logits missing."""
-    trainer, dataset, segment_ids = _make_extraction_setup()
-    feat_dir, logit_dir = tmp_path / "feats", tmp_path / "logits"
-    extract_features(trainer, dataset, feat_dir)  # as an earlier version wrote it
+    output_dirs = get_segment_output_dirs(tmp_path)
+    extract_features(trainer, dataset, output_dirs)
+    for path in output_dirs.labels.glob("*.npy"):
+        path.unlink()
     trainer.model.num_forward_calls = 0
 
-    stats = extract_features(trainer, dataset, feat_dir, logit_dir=logit_dir)
+    stats = extract_features(trainer, dataset, output_dirs)
 
     assert stats == dict(saved=len(segment_ids), skipped=0)
     for sid in segment_ids:
-        assert (logit_dir / f"{sid}.npy").exists()
+        assert (output_dirs.labels / f"{sid}.npy").exists()
+
+
+def test_targets_of_another_number_of_attributes_than_heads_are_rejected(tmp_path):
+    trainer, _, segment_ids = _make_extraction_setup(num_examples=2)
+    records = [Record(rgb=torch.randn(3), target=torch.tensor([0, 1]), segment_id=sid)
+               for sid in segment_ids]
+    with pytest.raises(RuntimeError, match="2 attributes, but the model has 1 heads"):
+        extract_features(trainer, _RecordListDataset(records, segment_ids),
+                         get_segment_output_dirs(tmp_path))
 
 
 # Packed feature store #############################################################################
@@ -408,60 +485,145 @@ def test_examples_are_read_from_the_pack_rather_than_per_segment_files(tmp_path,
 # Cache key / checkpoint resolution ################################################################
 
 
-def test_make_feat_cache_dir_is_keyed_by_experiment_and_checkpoint(tmp_path):
-    dir_a = make_feat_cache_dir(tmp_path, "exp1", "0_10_0.5", "float16")
-    dir_b = make_feat_cache_dir(tmp_path, "exp1", "1_20_0.6", "float16")
-    dir_c = make_feat_cache_dir(tmp_path, "exp2", "0_10_0.5", "float16")
-    assert len({dir_a, dir_b, dir_c}) == 3
-    assert dir_a == make_feat_cache_dir(tmp_path, "exp1", "0_10_0.5", "float16")
+def test_the_output_cache_is_keyed_by_experiment_checkpoint_and_output_data(tmp_path):
+    dir_a = make_output_cache_dir(tmp_path, "exp1", "0_10_0.5", None, "float16")
+    dir_b = make_output_cache_dir(tmp_path, "exp1", "1_20_0.6", None, "float16")
+    dir_c = make_output_cache_dir(tmp_path, "exp2", "0_10_0.5", None, "float16")
+    # The targets of sequential enhancement are the segments with outputs, so outputs
+    # extracted for other data must not share a directory.
+    dir_d = make_output_cache_dir(tmp_path, "exp1", "0_10_0.5", "make_data(all=True)", "float16")
+    assert len({dir_a, dir_b, dir_c, dir_d}) == 4
+    assert dir_a == make_output_cache_dir(tmp_path, "exp1", "0_10_0.5", None, "float16")
 
-    with (dir_a / "provenance.json").open() as f:
+    with (dir_d / "provenance.json").open() as f:
         assert json.load(f) == dict(experiment="exp1", checkpoint="0_10_0.5",
-                                    feat_dtype="float16")
+                                    output_data="make_data(all=True)", feat_dtype="float16",
+                                    format_version=2)
 
 
-def test_reusing_a_feature_cache_with_another_dtype_is_rejected(tmp_path):
+def test_reusing_an_output_cache_with_another_dtype_is_rejected(tmp_path):
     """A second dtype in one directory would leave the pack silently downcast."""
-    make_feat_cache_dir(tmp_path, "exp1", "0_10_0.5", "float16")
+    make_output_cache_dir(tmp_path, "exp1", "0_10_0.5", None, "float16")
     with pytest.raises(RuntimeError, match="feat_dtype='float16', not 'float32'"):
-        make_feat_cache_dir(tmp_path, "exp1", "0_10_0.5", "float32")
+        make_output_cache_dir(tmp_path, "exp1", "0_10_0.5", None, "float32")
 
 
 def test_get_restored_checkpoint_name():
-    cpman = SimpleNamespace(saved=["0_1_0.500", "1_2_0.700"], last_index=1,
-                            resuming_required=False, experiment_dir="d")
+    cpman = SimpleNamespace(loaded_checkpoint_name="1_2_0.700")
     assert get_restored_checkpoint_name(cpman) == "1_2_0.700"
 
-    cpman.last_index = -1
-    with pytest.raises(RuntimeError):
-        get_restored_checkpoint_name(cpman)
-
-    cpman.last_index = 1
-    cpman.resuming_required = True
+    cpman.loaded_checkpoint_name = None
     with pytest.raises(RuntimeError):
         get_restored_checkpoint_name(cpman)
 
 
 def test_make_lstm_experiment_args():
     args = make_lstm_experiment_args(
-        feat_dir=Path("C:/cache/seq_enh_feats/abc/feats"),
-        logit_dir=Path("C:/cache/seq_enh_feats/abc/logits"), attribute=2,
+        output_dir=Path("C:/cache/seq_enh_outputs/abc"), attribute=2,
         metadata_dir=Path("C:/data/IRAP_Vietnam"), context_offsets=(-4, -1, 0),
-        input_types=("feats",),
-        trainer_str="irap_gaim.seq_enh_lstm_trainer", metrics_str="", main_metrics_str="mF1",
-        resume="?", tracker=None, device="cuda:0")
-    assert args.data == ("irap_gaim.make_seq_enh_data(feat_dir='C:/cache/seq_enh_feats/abc/feats',"
-                         "logit_dir='C:/cache/seq_enh_feats/abc/logits',"
+        lstm_options=LSTMOptions(input_types=("feats",), hidden_dim=16, num_layers=3),
+        trainer_str="irap_gaim.seq_enh_lstm_trainer", main_metrics_str="mF1",
+        resume="?", tracker=None, device="cuda:0", seed=1)
+    assert args.data == ("irap_gaim.make_seq_enh_data(output_dir='C:/cache/seq_enh_outputs/abc',"
                          "attribute=2,metadata_dir='C:/data/IRAP_Vietnam',"
                          "context_offsets=(-4,-1,0),input_types=('feats',))")
     assert "n_classes=data.train.info.class_count" in args.model
     assert "input_dim=data.train.info.feat_dim" in args.model
     # Read at the classified segment, which is not the sequence midpoint for every window.
     assert "middle_index=data.train.info.target_index" in args.model
+    # The size is in the model string, and with it in the experiment path.
+    assert "hidden_dim=16,n_layers=3" in args.model
     assert (args.input_adapter, args.trainer, args.metrics) == (
-        "id", "irap_gaim.seq_enh_lstm_trainer", "")
+        "id", "irap_gaim.seq_enh_lstm_trainer", LSTM_METRICS)
     assert (args.resume, args.device, args.distributed) == ("?", "cuda:0", False)
-    assert args.main_metrics == "mF1"
+    assert (args.main_metrics, args.seed) == ("mF1", 1)
+
+
+# Configurations ###################################################################################
+
+
+def test_the_code_configuration_of_kacan_et_al():
+    """Checks the tables of `seq_enh.py` of the original code."""
+    from irap_data.attrs import get_attrs_to_include
+
+    configuration = KACAN_CODE_41_SEQ_ENH
+    assert len(configuration.attributes) == 41
+    assert set(get_attrs_to_include()) - set(configuration.attributes) == {
+        "Carriageway label", "Motorcycle observed flow"}
+    options = [configuration.get_lstm_options(a) for a in configuration.attributes]
+    sizes = [(o.hidden_dim, o.num_layers) for o in options]
+    assert {size: sizes.count(size) for size in set(sizes)} == {
+        (128, 4): 26, (64, 3): 10, (16, 2): 5}
+    assert sum(o.input_types == ("logits", "labels") for o in options) == 5
+    assert sum(o.input_types == ("feats", "logits", "labels") for o in options) == 36
+    assert configuration.get_lstm_options("Road condition") == LSTMOptions(
+        input_types=("feats", "logits", "labels"), hidden_dim=16, num_layers=2)
+    assert configuration.get_lstm_options("Median Type") == LSTMOptions(
+        input_types=("logits", "labels"), hidden_dim=64, num_layers=3)
+
+
+def test_the_default_code_configuration_adds_the_two_missing_attributes_to_the_code():
+    from irap_data.attrs import get_attrs_to_include
+
+    configuration = KACAN_CODE_SEQ_ENH
+    assert sorted(configuration.attributes) == sorted(get_attrs_to_include())
+    assert configuration.lstm_trainer == KACAN_CODE_41_SEQ_ENH.lstm_trainer
+    for attribute in KACAN_CODE_41_SEQ_ENH.attributes:
+        assert configuration.get_lstm_options(attribute) == KACAN_CODE_41_SEQ_ENH.get_lstm_options(
+            attribute)
+    for attribute in ("Carriageway label", "Motorcycle observed flow"):
+        assert configuration.get_lstm_options(attribute) == LSTMOptions(
+            input_types=("feats", "logits", "labels"), hidden_dim=128, num_layers=4)
+
+
+@pytest.mark.parametrize("output_data, file_name", [
+    ("irap_gaim.make_bh_data(use_ncontext_filter=False)", "kacan_code_577a599f.json"),
+    (None, "kacan_code_d41239fd.json")])
+def test_the_41_attribute_code_configuration_keeps_the_summary_paths_of_earlier_runs(
+        output_data, file_name):
+    """Checks the file names of the summaries written on daisy before the 43-attribute default
+    (2026-11-24), for the iRAP-BIH and the FPZ runs."""
+    path = get_seq_enh_summary_path("base", "1_1_0.6", KACAN_CODE_41_SEQ_ENH, output_data)
+    assert path.name == file_name
+
+
+def test_the_paper_configuration_of_kacan_et_al_has_a_readout_of_1280():
+    """Checks "A vector of size 1280": the last hidden states of 4 bidirectional layers of 128 and
+    the middle output of the last layer."""
+    options = KACAN_PAPER_SEQ_ENH.get_lstm_options("Lane width")
+    assert options == LSTMOptions(input_types=("logits", "labels"), hidden_dim=128, num_layers=4)
+    assert KACAN_PAPER_SEQ_ENH.attributes is None
+    model = GeneralLSTMModel(
+        n_classes=3, hidden_dim=options.hidden_dim, n_layers=options.num_layers,
+        input_encoders=dict(logits=IdentityEncoder(input_dim=3),
+                            labels=LabelEmbeddingEncoder(num_embeddings=3)))
+    assert model.fc.in_features == 1280
+    assert "hidden_dim=128,n_layers=4" in make_lstm_model_str(options)
+
+
+def test_a_configuration_needs_options_for_every_attribute():
+    options = LSTMOptions(input_types=("logits",), hidden_dim=4, num_layers=1)
+    with pytest.raises(ValueError, match="no LSTM options"):
+        SeqEnhConfiguration(name="c", lstm_trainer="t", attributes=("a", "b"),
+                            attribute_to_lstm_options=dict(a=options))
+    with pytest.raises(ValueError, match="not among the attributes"):
+        SeqEnhConfiguration(name="c", lstm_trainer="t", lstm_options=options, attributes=("a",),
+                            attribute_to_lstm_options=dict(b=options))
+    with pytest.raises(ValueError, match="Unknown input types"):
+        LSTMOptions(input_types=("images",), hidden_dim=4, num_layers=1)
+
+
+def test_the_configured_attributes_are_those_evaluated_for_the_base_model():
+    ordered_attrs = ["a", "b", "c", "d"]
+    options = LSTMOptions(input_types=("logits",), hidden_dim=4, num_layers=1)
+    unrestricted = SeqEnhConfiguration(name="c", lstm_trainer="t", lstm_options=options)
+    assert get_configured_attribute_indices(unrestricted, [0, 2, 3], ordered_attrs) == [0, 2, 3]
+    # `b` has no labels in this release, so the base model is not evaluated on it.
+    named = dc.replace(unrestricted, attributes=("d", "b", "a"))
+    assert get_configured_attribute_indices(named, [0, 2, 3], ordered_attrs) == [3, 0]
+    with pytest.raises(ValueError, match="does not have"):
+        get_configured_attribute_indices(dc.replace(unrestricted, attributes=("e",)), [0],
+                                         ordered_attrs)
 
 
 # Metric definition shared by the base run and sequential enhancement ##############################
@@ -473,39 +635,47 @@ def test_single_attribute_metrics_match_the_multi_attribute_ones():
     multi = MultiAttributeClassificationMetrics(
         {"a": (0, 3)}, metrics=tuple("a" + n for n in IRAP_ATTRIBUTE_METRIC_NAMES),
         ignore_missing_classes=IRAP_IGNORE_MISSING_CLASSES)
-    single = get_irap_attribute_metrics(class_count=3)
+    single, manual_review = get_irap_attribute_metrics(class_count=3)
 
     inner = multi.attr_to_cm_metrics["a"]
     assert set(inner.metrics) == set(IRAP_ATTRIBUTE_METRIC_NAMES)
-    assert set(single.metrics) == set(IRAP_ATTRIBUTE_METRIC_NAMES) | {"n"}
+    assert set(single.metrics) == set(IRAP_ATTRIBUTE_METRIC_NAMES) | {"A", "n"}
     assert inner.ignore_missing_classes == single.ignore_missing_classes
+    assert isinstance(manual_review, ManualReviewMetrics)
+    assert set(get_irap_attribute_metric_names()) == (
+        set(single.metrics) | set(manual_review.metrics)) - {"n"}
+    # One-hot outputs have no distribution to review by confidence.
+    assert len(get_irap_attribute_metrics(class_count=3, output_kind="hard")) == 1
 
 
 def test_averaging_per_attribute_metrics_reproduces_the_multi_attribute_ones():
-    """`amF1` is the mean of the per-attribute `mF1`, so the summary can just average."""
+    """`amF1` is the mean of the per-attribute `mF1`, and likewise for the accuracy and the
+    manual review proportion, so the summary can average them."""
     from vidlu.utils.collections import NameDict
     from vidlu_irap_gaim.metrics import MultiAttributeClassificationMetrics
 
     torch.manual_seed(0)
     class_counts = {0: 3, 1: 2}
+    metric_names = get_irap_attribute_metric_names()
     multi = MultiAttributeClassificationMetrics(
         {a: (a, c) for a, c in class_counts.items()},
-        metrics=tuple("a" + n for n in IRAP_ATTRIBUTE_METRIC_NAMES),
-        ignore_missing_classes=IRAP_IGNORE_MISSING_CLASSES)
-    singles = {a: get_irap_attribute_metrics(class_count=c) for a, c in class_counts.items()}
+        metrics=tuple("a" + n for n in metric_names), output_kind="logits",
+        ignore_missing_classes=IRAP_IGNORE_MISSING_CLASSES,
+        extra_distribution_metric_kinds=(MANUAL_REVIEW_METRIC_KIND,))
 
     target = torch.stack([torch.randint(c, (32,)) for c in class_counts.values()], dim=1)
     outs = [torch.randn(32, c) for c in class_counts.values()]
     multi.update(NameDict(out=outs, target=target))
-    for a, m in singles.items():
-        m.update(NameDict(out=outs[a], target=target[:, a]))
 
-    per_attribute = {a: dict(split=m.compute()) for a, m in singles.items()}
+    per_attribute = {a: dict(split=compute_irap_attribute_metrics(target[:, a], outs[a], c))
+                     for a, c in class_counts.items()}
+    assert per_attribute[0]["split"]["n"] == 32
     averaged, missing = summarize_multi_attribute(per_attribute, list(class_counts))
     assert missing == []
     assert averaged["split"]["num_attributes"] == 2
     expected = multi.compute()
-    for name in IRAP_ATTRIBUTE_METRIC_NAMES:
+    assert {"amF1", "aA", "aMRP90"} <= set(averaged["split"])
+    for name in metric_names:
         assert averaged["split"][f"a{name}"] == pytest.approx(expected[f"a{name}"], rel=1e-6)
 
 
@@ -521,7 +691,7 @@ def test_summary_leaves_out_and_reports_attributes_without_results():
 def test_the_evaluated_attributes_are_the_canonical_subset_labeled_in_this_release():
     """What `train_seq_enh(attributes=None)` now trains: exactly what the summary averages.
 
-    IRAP-Vietnam annotates 34 of the canonical 41 and adds 4 attributes of its own; the 4 are
+    IRAP-Vietnam annotates 35 of the canonical 43 and adds 3 attributes of its own. The 3 are
     outside `get_attrs_to_include`, so neither the base run's `amF1` nor this covers them.
     """
     from irap_data.attrs import (IRAP_BH_ATTRS_TO_INCLUDE, IRAP_VIETNAM_ATTRS_ALL,
@@ -534,7 +704,7 @@ def test_the_evaluated_attributes_are_the_canonical_subset_labeled_in_this_relea
 
     indices = get_evaluated_attribute_indices(vietnam_info)
     assert [schema_order[i] for i in indices] == list(IRAP_VIETNAM_ATTRS_SHARED)
-    assert len(indices) == 34
+    assert len(indices) == 35
 
 
 def test_summary_drops_attributes_whose_metric_is_undefined():
@@ -566,27 +736,28 @@ def test_summary_rejects_attributes_evaluated_with_different_metrics():
 
 
 def _write_synthetic_seq_enh_inputs(root: Path, *, num_segments=60, feat_dim=6,
-                                    with_unlabeled_attribute=False):
-    """Creates IRAP-style metadata JSONs and per-segment base-model outputs.
+                                    with_unlabeled_attribute=False,
+                                    attrs=("attr_a", "attr_b")):
+    """Creates IRAP-style metadata JSONs and per-segment base-model outputs and targets.
 
-    Writes both of what `extract_features` writes: features, and the per-attribute
-    logits with the `attribute_slices.json` describing their columns.
+    Writes what `extract_features` writes to `get_segment_output_dirs(root)`: features,
+    the per-attribute logits with the `attribute_slices.json` describing their columns,
+    and the targets.
 
-    `with_unlabeled_attribute` adds an attribute that appears in the metadata but
-    in no coding table, as IRAP-Vietnam's flow attributes do.
+    `with_unlabeled_attribute` adds an attribute without a label in any segment, as
+    IRAP-Vietnam's flow attributes are. `attrs` names the two labeled attributes, with 2
+    and 3 classes.
     """
     rng = np.random.RandomState(0)
     metadata_dir = root / "metadata"
-    feat_dir = root / "feats"
-    logit_dir = root / "logits"
-    metadata_dir.mkdir()
-    feat_dir.mkdir()
-    logit_dir.mkdir()
+    output_dirs = get_segment_output_dirs(root)
+    for directory in (metadata_dir, output_dirs.feats, output_dirs.logits, output_dirs.labels):
+        directory.mkdir(parents=True)
 
     segment_ids = [f"s{i:03d}" for i in range(num_segments)]
-    attrs = ["attr_a", "attr_b"]
-    attr_values = {"attr_a": ["v0", "v1"], "attr_b": ["w0", "w1", "w2"]}
-    coded_attrs = list(attrs)
+    attrs = list(attrs)
+    attr_values = {attrs[0]: ["v0", "v1"], attrs[1]: ["w0", "w1", "w2"]}
+    labeled_attrs = list(attrs)
     if with_unlabeled_attribute:
         attrs.append("attr_empty")
         attr_values["attr_empty"] = ["e0", "e1"]
@@ -599,10 +770,6 @@ def _write_synthetic_seq_enh_inputs(root: Path, *, num_segments=60, feat_dim=6,
         ), f)
     with (metadata_dir / "road_id_to_segment_id_sequence.json").open("w") as f:
         json.dump(dict(road0=segment_ids), f)
-    with (metadata_dir / "segment_id_to_road_data.json").open("w") as f:
-        json.dump({sid: dict(required_attributes={
-            a: rng.randint(len(attr_values[a])) + 1 for a in coded_attrs})
-            for sid in segment_ids}, f)
     # Contiguous runs long enough that a window fits inside each split.
     with (metadata_dir / "splits.json").open("w") as f:
         json.dump(dict(train=segment_ids[:40], val=segment_ids[40:50],
@@ -613,13 +780,20 @@ def _write_synthetic_seq_enh_inputs(root: Path, *, num_segments=60, feat_dim=6,
     for a in attrs:
         slices.append([start, start + len(attr_values[a])])
         start += len(attr_values[a])
-    (logit_dir / "attribute_slices.json").write_text(json.dumps(slices))
+    (output_dirs.logits / "attribute_slices.json").write_text(json.dumps(slices))
 
+    segment_id_to_labels = {
+        sid: [int(rng.randint(len(attr_values[a]))) if a in labeled_attrs else -1 for a in attrs]
+        for sid in segment_ids}
     for sid in segment_ids:
-        np.save(feat_dir / f"{sid}.npy", rng.randn(feat_dim).astype(np.float16))
-        np.save(logit_dir / f"{sid}.npy", rng.randn(start).astype(np.float16))
-    return SimpleNamespace(metadata_dir=metadata_dir, feat_dir=feat_dir, logit_dir=logit_dir,
-                           segment_ids=segment_ids, attribute_slices=slices)
+        np.save(output_dirs.feats / f"{sid}.npy", rng.randn(feat_dim).astype(np.float16))
+        np.save(output_dirs.logits / f"{sid}.npy", rng.randn(start).astype(np.float32))
+        np.save(output_dirs.labels / f"{sid}.npy",
+                np.array(segment_id_to_labels[sid], dtype=np.int16))
+    return SimpleNamespace(metadata_dir=metadata_dir, output_dir=root,
+                           feat_dir=output_dirs.feats, logit_dir=output_dirs.logits,
+                           segment_ids=segment_ids, attribute_slices=slices, attrs=attrs,
+                           attr_values=attr_values, segment_id_to_labels=segment_id_to_labels)
 
 
 def _make_stub_dirs(root: Path):
@@ -636,20 +810,33 @@ class _RecordingTracker:
     def __init__(self):
         self.exit_code = None
 
+    def log_scalars(self, metrics, step, split=None):
+        pass
+
+    def log_images(self, images, step, split=None):
+        pass
+
+    def log_table(self, name, rows, step, split=None):
+        pass
+
     def finish(self, exit_code):
         self.exit_code = exit_code
 
 
+# Two epochs on batches of 4, appended to a trainer name.
+TEST_TRAINER_OVERRIDES = ",epoch_count=2,batch_size=4,eval_batch_size=4,eval_count=2"
+
+
 def _lstm_args_for(inputs, *, attribute=0, context_offsets=TEST_CONTEXT_OFFSETS,
-                   input_types=("feats",)):
+                   input_types=("feats",), trainer="irap_gaim.seq_enh_lstm_trainer", seed=None,
+                   trainer_overrides=TEST_TRAINER_OVERRIDES, resume=None):
     return make_lstm_experiment_args(
-        feat_dir=inputs.feat_dir, logit_dir=inputs.logit_dir, attribute=attribute,
+        output_dir=inputs.output_dir, attribute=attribute,
         metadata_dir=inputs.metadata_dir, context_offsets=context_offsets,
-        input_types=input_types,
-        trainer_str="irap_gaim.seq_enh_lstm_trainer,epoch_count=2,batch_size=4,"
-                    "eval_batch_size=4,eval_count=2",
-        metrics_str=DEFAULT_LSTM_METRICS, main_metrics_str=IRAP_MAIN_METRIC, resume=None,
-        tracker=None, device="cpu")
+        lstm_options=LSTMOptions(input_types=input_types, hidden_dim=8, num_layers=2),
+        trainer_str=trainer + trainer_overrides,
+        main_metrics_str=IRAP_MAIN_METRIC, resume=resume,
+        tracker=None, device="cpu", seed=seed)
 
 
 def _raise_boom(*args, **kwargs):
@@ -665,10 +852,12 @@ def test_a_failed_lstm_training_is_not_reported_to_the_tracker_as_successful(tmp
 
     tracker = _RecordingTracker()
     stub_experiment = SimpleNamespace(
-        tracker=tracker, data={"train": []},
+        tracker=tracker, data={"train": []}, cpman=SimpleNamespace(),
         trainer=SimpleNamespace(train=_raise_boom))
 
     import vidlu.experiments as ve
+    # The args' tracker string cannot name a test double.
+    monkeypatch.setattr(ve, "make_tracker", lambda training_args, experiment_dir: tracker)
     monkeypatch.setattr(ve.TrainingExperiment, "from_args",
                         staticmethod(lambda *a, **kw: stub_experiment))
     with pytest.raises(RuntimeError, match="boom"):
@@ -676,42 +865,422 @@ def test_a_failed_lstm_training_is_not_reported_to_the_tracker_as_successful(tmp
     assert tracker.exit_code not in (0, None)
 
 
-def test_a_successful_lstm_training_reports_a_zero_exit_code(tmp_path, monkeypatch):
-    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
-    dirs = _make_stub_dirs(tmp_path)
-    args = _lstm_args_for(inputs)
+def test_lstm_experiment_end_to_end(tmp_path, monkeypatch):
+    import vidlu.experiments as ve
 
     tracker = _RecordingTracker()
-    import vidlu.experiments as ve
-    real_from_args = ve.TrainingExperiment.from_args
+    # The args' tracker string cannot name a test double.
+    monkeypatch.setattr(ve, "make_tracker", lambda training_args, experiment_dir: tracker)
+    seeds = []
+    seed_rngs = ve.seed_rngs
 
-    def from_args_with_tracker(*a, **kw):
-        experiment = real_from_args(*a, **kw)
-        experiment.tracker = tracker  # the args' tracker string cannot name a test double
-        return experiment
+    def record_and_seed_rngs(seed):
+        seeds.append(seed)
+        seed_rngs(seed)
 
-    monkeypatch.setattr(ve.TrainingExperiment, "from_args",
-                        staticmethod(from_args_with_tracker))
-    _train_lstm_experiment(args, dirs)
-    assert tracker.exit_code == 0
-
-
-def test_lstm_experiment_end_to_end(tmp_path):
+    monkeypatch.setattr(ve, "seed_rngs", record_and_seed_rngs)
     inputs = _write_synthetic_seq_enh_inputs(tmp_path)
     dirs = _make_stub_dirs(tmp_path)
 
     # All three sources, so the run covers the mapping form of `data` (and thus the
     # per-input encoders) rather than only the bare-tensor one.
-    args = _lstm_args_for(inputs, input_types=("feats", "logits", "labels"))
-    split_to_metrics = _train_lstm_experiment(args, dirs)
+    args = _lstm_args_for(inputs, input_types=("feats", "logits", "labels"), seed=3)
+    result = _train_lstm_experiment(args, dirs)
 
-    # Accuracy comes from the classification problem defaults, the rest from DEFAULT_LSTM_METRICS.
-    assert {"A", "mP", "mR", "mF1", "n"} <= set(split_to_metrics["val"])
+    assert tracker.exit_code == 0
+    # Without a seed, the RNGs are seeded with 0, so equal results of two runs with the same
+    # seed would not show that the seed is used.
+    assert seeds == [3]
+    # The seed is part of the run ID, as for an experiment of `run.py train -s 3`.
+    assert any(p.parent.parent.name == "0@3" for p in dirs.saved_states.rglob("perf.json"))
+    assert set(result.split_to_metrics) == {"val", "test"}
+    assert set(result.split_to_metrics["val"]) == {*get_irap_attribute_metric_names(), "n"}
     # A checkpoint was saved under the stub saved_states root.
     assert any(dirs.saved_states.rglob("model_state.pth"))
-    # `resume=None` means the last checkpoint is the one evaluated, and checkpoints are ranked
-    # by the main metric, so the last checkpoint's `perf` is the reported main metric value.
-    perf_paths = sorted(dirs.saved_states.rglob("perf.json"),
-                        key=lambda p: int(p.parent.name.split("_")[0]))
-    last_perf = json.loads(perf_paths[-1].read_text())
-    assert last_perf == pytest.approx(split_to_metrics["val"][IRAP_MAIN_METRIC])
+    # The best checkpoint is the one evaluated, and checkpoints are ranked by the main metric,
+    # so the highest `perf` is the reported main metric value.
+    perfs = {p.parent.name: json.loads(p.read_text())
+             for p in dirs.saved_states.rglob("perf.json")}
+    assert perfs[result.checkpoint_name] == max(perfs.values())
+    assert max(perfs.values()) == pytest.approx(result.split_to_metrics["val"][IRAP_MAIN_METRIC])
+    # The result names the segments that the metrics are over, for scoring the base model.
+    dataset = _make_seq_enh_data(inputs)["val"]
+    assert result.split_to_segment_ids["val"] == tuple(dataset.segment_ids)
+    assert result.split_to_metrics["val"]["n"] == len(dataset) == 6
+
+
+@pytest.mark.parametrize("trainer_name, weighting", [
+    ("seq_enh_lstm_kacan_code_trainer", "inverse_frequency"),
+    ("seq_enh_lstm_kacan_paper_trainer", "balanced_recall")])
+def test_the_trainers_of_kacan_et_al_weight_the_classes(trainer_name, weighting):
+    """Checks the weighting of the code (fixed) and of the paper (dynamic).
+    `test_dynamic_weights.py` tests the weights of each weighting."""
+    import vidlu_irap_gaim as irap_gaim
+    from vidlu_irap_gaim.losses import ClassWeightedCrossEntropyLoss
+    from vidlu_irap_gaim.training.dynamic_weights import SingleAttributeClassWeights
+
+    config = getattr(irap_gaim, trainer_name)
+    assert isinstance(config.loss, ClassWeightedCrossEntropyLoss)
+    [class_weights_f] = [f for f in config.extension_fs
+                         if getattr(f, "func", f) is SingleAttributeClassWeights]
+    assert class_weights_f.keywords == dict(weighting=weighting)
+
+
+THREE_EPOCH_TRAINER_OVERRIDES = ",epoch_count=3,batch_size=4,eval_batch_size=4,eval_count=3"
+
+
+def _get_checkpoint_names(dirs) -> set[str]:
+    return {p.parent.name for p in dirs.saved_states.rglob("perf.json")}
+
+
+def test_every_epoch_is_evaluated_before_old_checkpoints_are_removed(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    dirs = _make_stub_dirs(tmp_path)
+    result = _train_lstm_experiment(
+        _lstm_args_for(inputs, trainer_overrides=THREE_EPOCH_TRAINER_OVERRIDES), dirs)
+
+    assert [entry["num_epochs"] for entry in result.per_epoch] == [1, 2, 3]
+    assert all(set(entry["splits"]) == {"val", "test"} for entry in result.per_epoch)
+    # The entry of the reported checkpoint has its metrics.
+    best = next(e for e in result.per_epoch if e["checkpoint"] == result.checkpoint_name)
+    for split in ("val", "test"):
+        assert best["splits"][split]["mF1"] == pytest.approx(result.split_to_metrics[split]["mF1"])
+    # Afterwards only the best and the last checkpoint are kept.
+    kept = _get_checkpoint_names(dirs)
+    assert kept == {result.checkpoint_name, result.per_epoch[-1]["checkpoint"]}
+
+    # A finished experiment reads the written evaluations instead of the deleted checkpoints.
+    again = _train_lstm_experiment(
+        _lstm_args_for(inputs, trainer_overrides=THREE_EPOCH_TRAINER_OVERRIDES, resume="?"),
+        dirs)
+    assert json.dumps(again.per_epoch) == json.dumps(result.per_epoch)  # NaN != NaN
+    assert again.checkpoint_name == result.checkpoint_name
+
+
+def test_an_experiment_without_a_checkpoint_of_every_epoch_has_no_per_epoch_metrics(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    dirs = _make_stub_dirs(tmp_path)
+    args = _lstm_args_for(inputs, trainer_overrides=THREE_EPOCH_TRAINER_OVERRIDES)
+    _train_lstm_experiment(args, dirs)
+    # An experiment with only the best and the last checkpoint, without per-epoch evaluations.
+    per_epoch_path, = dirs.saved_states.rglob(PER_EPOCH_METRICS_FILE_NAME)
+    per_epoch_path.unlink()
+
+    result = _train_lstm_experiment(dc.replace(args, resume="?"), dirs)
+
+    assert result.per_epoch is None
+    assert result.split_to_metrics["val"]["n"] == 6
+
+
+def test_written_per_epoch_metrics_of_other_checkpoints_are_rejected(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path)
+    dirs = _make_stub_dirs(tmp_path)
+    args = _lstm_args_for(inputs, trainer_overrides=THREE_EPOCH_TRAINER_OVERRIDES)
+    _train_lstm_experiment(args, dirs)
+    per_epoch_path, = dirs.saved_states.rglob(PER_EPOCH_METRICS_FILE_NAME)
+    per_epoch_path.write_text(json.dumps([dict(checkpoint="0_x", num_epochs=1, splits={})]))
+
+    with pytest.raises(RuntimeError, match="earlier training"):
+        _train_lstm_experiment(dc.replace(args, resume="?"), dirs)
+
+
+def test_the_epoch_selected_on_test_is_the_first_with_the_best_test_mf1():
+    def entry(name, val_mf1, test_mf1):
+        return dict(checkpoint=name, splits=dict(val=dict(mF1=val_mf1), test=dict(mF1=test_mf1)))
+
+    per_epoch = [entry("0", 0.9, 0.5), entry("1", 0.1, 0.7), entry("2", 0.2, 0.7)]
+    assert select_epoch_on_test(per_epoch)["checkpoint"] == "1"
+
+
+# Scoring the base model on the segments of sequential enhancement ################################
+
+
+def test_the_base_model_is_scored_from_the_cached_logits_and_targets(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path, with_unlabeled_attribute=True)
+    segment_ids = inputs.segment_ids[40:50]
+    metrics = compute_base_metrics_on_segments(
+        get_segment_output_dirs(inputs.output_dir), [0, 1], segment_ids)
+    for attribute in (0, 1):
+        start, end = inputs.attribute_slices[attribute]
+        predictions = [int(np.load(inputs.logit_dir / f"{sid}.npy")[start:end].argmax())
+                       for sid in segment_ids]
+        targets = [inputs.segment_id_to_labels[sid][attribute] for sid in segment_ids]
+        assert metrics[attribute]["n"] == 10
+        assert metrics[attribute]["A"] == pytest.approx(
+            np.mean(np.array(predictions) == np.array(targets)))
+        assert set(metrics[attribute]) == {*get_irap_attribute_metric_names(), "n"}
+    # Segments without a label for an attribute are not scored for it.
+    assert compute_base_metrics_on_segments(
+        get_segment_output_dirs(inputs.output_dir), [2], segment_ids)[2]["n"] == 0
+
+
+def test_output_data_must_cover_the_base_data():
+    def dataset(segment_ids, class_counts=(2, 3),
+                context_window=ContextWindow.required((0, -1))):
+        return SimpleNamespace(info=dict(segment_ids=segment_ids, class_counts=class_counts,
+                                         context_window=context_window,
+                                         metadata_dir="metadata"))
+
+    base = dict(train=dataset(["a", "b"]), val=dataset(["c"]), val_quick=dataset(["c"]))
+    check_output_datasets_cover_base_datasets(
+        dict(train=dataset(["a", "b", "x"]), val=dataset(["y", "c"]), test=dataset(["z"])), base)
+    with pytest.raises(ValueError, match="1 of the 2 segments of the split 'train'"):
+        check_output_datasets_cover_base_datasets(dict(train=dataset(["a"])), base)
+    with pytest.raises(ValueError, match="class_counts"):
+        check_output_datasets_cover_base_datasets(
+            dict(train=dataset(["a", "b"], class_counts=(2,))), base)
+    with pytest.raises(ValueError, match="context_window"):
+        check_output_datasets_cover_base_datasets(
+            dict(train=dataset(["a", "b"],
+                               context_window=ContextWindow.optional_except_zero((0, -1)))),
+            base)
+    with pytest.raises(ValueError, match="none of which"):
+        check_output_datasets_cover_base_datasets(dict(other=dataset(["a"])), base)
+
+
+def test_the_summary_path_depends_on_the_configuration_and_the_output_data(tmp_path):
+    options = LSTMOptions(input_types=("logits",), hidden_dim=4, num_layers=1)
+    configuration = SeqEnhConfiguration(name="small", lstm_trainer="t", lstm_options=options)
+    path = get_seq_enh_summary_path(tmp_path, "2_2_0.619", configuration, None)
+    assert path.parent == tmp_path / "seq_enh_2_2_0.619"
+    assert path.name.startswith("small_") and path.suffix == ".json"
+    assert path == get_seq_enh_summary_path(tmp_path, "2_2_0.619", configuration, None)
+    other_paths = {
+        get_seq_enh_summary_path(tmp_path, "2_2_0.619", configuration, "make_data()"),
+        get_seq_enh_summary_path(tmp_path, "2_2_0.619",
+                                 dc.replace(configuration, lstm_trainer="u"), None)}
+    assert len({path, *other_paths}) == 3
+
+
+# The whole pipeline on a stub base experiment ####################################################
+
+
+class _MultiHeadModel(nn.Module):
+    """A stand-in for the base classifier: features, and one head per attribute."""
+
+    def __init__(self, class_counts, input_dim=3, feat_dim=4):
+        super().__init__()
+        self.features = nn.Linear(input_dim, feat_dim)
+        self.heads = nn.ModuleList(nn.Linear(feat_dim, c) for c in class_counts)
+        self.num_forward_calls = 0
+
+    def forward(self, x, return_features=False):
+        self.num_forward_calls += 1
+        feats = self.features(x)
+        logits = tuple(head(feats) for head in self.heads)
+        return (logits, feats) if return_features else logits
+
+
+CANONICAL_TEST_ATTRS = ("Number of lanes", "Lane width")
+
+
+def _make_stub_base_experiment(inputs, experiment_dir: Path, *,
+                               context_window=ContextWindow.required((0,))):
+    """Makes a restored base experiment on the synthetic metadata, with random inputs and the
+    targets of `inputs`. `context_window` describes the frames of its datasets, but each input
+    is one random vector."""
+    torch.manual_seed(0)
+    class_counts = tuple(len(inputs.attr_values[a]) for a in inputs.attrs)
+    splits = json.loads((inputs.metadata_dir / "splits.json").read_text())
+    split_of = {sid: name for name, segment_ids in splits.items() for sid in segment_ids}
+    segment_id_to_rgb = {sid: torch.randn(3) for sid in inputs.segment_ids}
+
+    def make_dataset(segment_ids):
+        records = [Record(rgb=segment_id_to_rgb[sid],
+                          target=torch.tensor(inputs.segment_id_to_labels[sid]), segment_id=sid)
+                   for sid in segment_ids]
+        return VidluDataset(name="stub", data=records, info=dict(
+            dataset_name="bh", split=split_of[segment_ids[0]],
+            segment_ids=segment_ids, metadata_dir=str(inputs.metadata_dir),
+            class_counts=class_counts, context_window=context_window,
+            attr_to_num_labeled={a: len(segment_ids) for a in inputs.attrs},
+            attr_to_value_to_class_idx={a: {v: i for i, v in enumerate(inputs.attr_values[a])}
+                                        for a in inputs.attrs}))
+
+    return SimpleNamespace(
+        data={name: make_dataset(segment_ids) for name, segment_ids in splits.items()},
+        trainer=_StubTrainer(_MultiHeadModel(class_counts)),
+        cpman=SimpleNamespace(saved=["0_1_0.500"], loaded_checkpoint_name="0_1_0.500",
+                              experiment_dir=experiment_dir, experiment_name="base"),
+        training_args=SimpleNamespace(seed=0, imports="", pre="", factory_version=2),
+        segment_id_to_rgb=segment_id_to_rgb)
+
+
+def _make_test_configuration():
+    return SeqEnhConfiguration(
+        name="test",
+        lstm_trainer="irap_gaim.seq_enh_lstm_kacan_code_trainer" + TEST_TRAINER_OVERRIDES,
+        lstm_options=LSTMOptions(input_types=("logits", "labels"), hidden_dim=4, num_layers=1),
+        attribute_to_lstm_options={"Lane width": LSTMOptions(
+            input_types=("feats", "logits", "labels"), hidden_dim=8, num_layers=2)},
+        context_offsets=TEST_CONTEXT_OFFSETS)
+
+
+def _compute_base_accuracy(exp, inputs, attribute, segment_ids):
+    with torch.no_grad():
+        logits = exp.trainer.model(
+            torch.stack([exp.segment_id_to_rgb[sid] for sid in segment_ids]))[attribute]
+    targets = torch.tensor([inputs.segment_id_to_labels[sid][attribute] for sid in segment_ids])
+    return (logits.argmax(1) == targets).float().mean().item()
+
+
+def test_the_pipeline_compares_the_base_model_and_sequential_enhancement(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path, attrs=CANONICAL_TEST_ATTRS)
+    dirs = _make_stub_dirs(tmp_path)
+    exp = _make_stub_base_experiment(inputs, tmp_path / "base_experiment")
+    configuration = _make_test_configuration()
+
+    summary = train_seq_enh(exp, configuration, dirs=dirs)
+
+    # Both attributes, each with its own model, scored on the 6 val segments with a window.
+    assert list(summary["attributes"]) == list(CANONICAL_TEST_ATTRS)
+    assert summary["attributes"]["Lane width"]["lstm_options"]["hidden_dim"] == 8
+    assert summary["attributes"]["Number of lanes"]["lstm_options"]["input_types"] == [
+        "logits", "labels"]
+    lstm_segment_ids = inputs.segment_ids[44:50]
+    for attribute, name in enumerate(CANONICAL_TEST_ATTRS):
+        val = summary["attributes"][name]["splits"]["val"]
+        assert val["base"]["n"] == val["seq_enh"]["n"] == 6
+        assert val["base"]["A"] == pytest.approx(
+            _compute_base_accuracy(exp, inputs, attribute, lstm_segment_ids))
+    averages = summary["averages"]["val"]
+    for kind in ("base", "seq_enh"):
+        assert averages[kind]["num_attributes"] == 2
+        assert {"amF1", "aA", "aMRP90"} <= set(averages[kind])
+    assert averages["base"]["aA"] == pytest.approx(np.mean(
+        [summary["attributes"][name]["splits"]["val"]["base"]["A"]
+         for name in CANONICAL_TEST_ATTRS]))
+
+    # The diagnostic: the best test mF1 over the epochs of each attribute, averaged.
+    test_selected = summary["seq_enh_epoch_selected_on_test"]
+    assert test_selected["attributes_without_per_epoch_metrics"] == []
+    assert test_selected["test"]["num_attributes"] == 2
+    assert test_selected["test"]["amF1"] == pytest.approx(np.mean(
+        [max(e["splits"]["test"]["mF1"] for e in summary["attributes"][name]["per_epoch"])
+         for name in CANONICAL_TEST_ATTRS]))
+    assert test_selected["test"]["amF1"] >= summary["averages"]["test"]["seq_enh"]["amF1"]
+
+    # The base model on its whole val split, as its own evaluation scores it.
+    base_val = summary["base_on_base_splits"]["val"]
+    assert (base_val["num_segments"], base_val["num_attributes"]) == (10, 2)
+    assert base_val["aA"] == pytest.approx(np.mean(
+        [_compute_base_accuracy(exp, inputs, a, inputs.segment_ids[40:50]) for a in (0, 1)]))
+
+    summary_path = get_seq_enh_summary_path(tmp_path / "base_experiment", "0_1_0.500",
+                                            configuration, None)
+    written = json.loads(summary_path.read_text())
+    assert written["averages"]["val"]["seq_enh"]["amF1"] == averages["seq_enh"]["amF1"]
+    assert written["configuration"]["name"] == "test" and written["not_trained"] == []
+
+    # A second run extracts nothing and trains nothing, and reports the same.
+    exp.trainer.model.num_forward_calls = 0
+    again = train_seq_enh(exp, configuration, dirs=dirs)
+    assert exp.trainer.model.num_forward_calls == 0
+    assert again["averages"]["val"]["seq_enh"]["amF1"] == averages["seq_enh"]["amF1"]
+
+
+def test_a_run_of_some_attributes_writes_no_summary_file(tmp_path):
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path, attrs=CANONICAL_TEST_ATTRS)
+    dirs = _make_stub_dirs(tmp_path)
+    exp = _make_stub_base_experiment(inputs, tmp_path / "base_experiment")
+    configuration = _make_test_configuration()
+
+    summary = train_seq_enh(exp, configuration, attributes=["Lane width"], dirs=dirs)
+
+    assert list(summary["attributes"]) == ["Lane width"]
+    assert summary["not_trained"] == ["Number of lanes"]
+    assert summary["averages"]["val"]["seq_enh"]["num_attributes"] == 1
+    assert not get_seq_enh_summary_path(tmp_path / "base_experiment", "0_1_0.500",
+                                        configuration, None).exists()
+    with pytest.raises(ValueError, match="not among those of the configuration"):
+        train_seq_enh(exp, dc.replace(configuration, attributes=("Lane width",)),
+                      attributes=["Number of lanes"], dirs=dirs)
+
+
+def test_the_context_window_of_sequential_enhancement_reaches_the_base_frames():
+    window = get_seq_enh_context_window(ContextWindow.required((0, -1, -4)), range(-10, 11))
+    assert window.offsets == window.required_offsets == tuple(range(10, -15, -1))
+    assert window.in_split_offsets == tuple(range(10, -11, -1))
+    assert get_seq_enh_context_window(ContextWindow.required((0,)), (-4, -1, 0)) == (
+        ContextWindow.required((0, -1, -4), in_split_offsets=(0, -1, -4)))
+
+
+def test_the_optional_frames_of_the_base_model_stay_optional_outside_the_window():
+    # The frame before a window segment is optional, unless it is inside the window.
+    window = get_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-2, -1, 0))
+    assert window.offsets == (0, -1, -2, -3)
+    assert window.required_range == window.in_split_range == range(-2, 1)
+    assert window.optional_offsets == (-3,)
+    # The base model's required range holds around each window segment.
+    window = get_seq_enh_context_window(ContextWindow.required((0, -1)), (-2, -1, 0))
+    assert window.required_range == range(-3, 1)
+    assert window.in_split_range == range(-2, 1)
+
+
+def test_a_smoothing_window_with_gaps_makes_its_whole_span_in_split():
+    window = get_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-4, -1, 0))
+    assert window.offsets == (0, -1, -2, -4, -5)
+    assert window.in_split_offsets == (0, -1, -2, -4)
+    assert window.optional_offsets == (-5,)
+
+
+def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
+    import irap_evaluation as ie
+
+    from vidlu_irap_gaim import prediction_files
+    from vidlu_irap_gaim.seq import pipeline
+
+    inputs = _write_synthetic_seq_enh_inputs(tmp_path, attrs=CANONICAL_TEST_ATTRS)
+    dirs = _make_stub_dirs(tmp_path)
+    exp = _make_stub_base_experiment(inputs, tmp_path / "base_experiment")
+    configuration = _make_test_configuration()
+    with pytest.raises(RuntimeError, match="Run train_seq_enh"):
+        write_seq_enh_predictions(exp, configuration, prediction_output_data="val_and_test",
+                                  dirs=dirs)
+    summary = train_seq_enh(exp, configuration, dirs=dirs)
+
+    # The stub experiment has no training configuration to describe, and the prediction data
+    # are its val and test datasets, as the outputs of a data factory string would be.
+    base_model_info = ie.ModelInfo("base_best", training_splits=("train",),
+                                   early_stopping_splits=("val",), seed=0)
+    monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
+                        lambda exp: base_model_info)
+    monkeypatch.setattr(pipeline, "make_output_datasets",
+                        lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
+    split_to_path = write_seq_enh_predictions(exp, configuration,
+                                              prediction_output_data="val_and_test", dirs=dirs)
+
+    assert split_to_path["val"].parent == tmp_path / "base_experiment" / "seq_enh_0_1_0.500"
+    predictions = ie.read_predictions(split_to_path["val"])
+    header = predictions.header
+    assert (header.dataset, header.split) == ("bh", "val")
+    # The base model reads only its own frame, so the frames read are those of the window.
+    assert header.context_offsets == (0, -1, -4)
+    assert header.in_split_offsets == (-4, -1, 0)
+    assert "optional_context_offsets" not in header.model.details
+    assert header.model.method_name == (
+        f"base_best+{get_seq_enh_configuration_id(configuration, None)}")
+    assert (header.model.training_splits, header.model.early_stopping_splits) == (
+        ("train",), ("val",))
+    assert header.model.details["seq_enh"]["configuration"]["name"] == "test"
+    assert predictions.attributes == CANONICAL_TEST_ATTRS
+    assert predictions.segment_ids == tuple(inputs.segment_ids[44:50])
+    # The predictions are those of the LSTMs that the summary scored.
+    for attribute, name in enumerate(CANONICAL_TEST_ATTRS):
+        targets = np.array([inputs.segment_id_to_labels[s][attribute]
+                            for s in predictions.segment_ids])
+        accuracy = (predictions.probs[name].argmax(1) == targets).mean()
+        assert accuracy == pytest.approx(summary["attributes"][name]["splits"]["val"]["seq_enh"]["A"])
+
+    # A base model that accepts missing context frames needs only the span of the window, and
+    # reads the frame before each window segment if it exists. The window (-4, -1, 0) has gaps,
+    # so its span -4..0 is in-split, with the frame at -2.
+    padding_exp = _make_stub_base_experiment(
+        inputs, tmp_path / "base_experiment",
+        context_window=ContextWindow.optional_except_zero((0, -1)))
+    split_to_path = write_seq_enh_predictions(padding_exp, configuration,
+                                              prediction_output_data="val_and_test", dirs=dirs)
+    header = ie.read_prediction_header(split_to_path["val"])
+    assert header.context_offsets == (0, -1, -2, -4)
+    assert header.model.details["optional_context_offsets"] == [-5]
+    assert header.in_split_offsets == (-4, -2, -1, 0)

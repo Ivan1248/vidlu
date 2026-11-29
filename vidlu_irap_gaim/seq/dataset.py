@@ -1,3 +1,4 @@
+import dataclasses as dc
 from pathlib import Path
 from typing import Protocol, Sequence
 
@@ -6,8 +7,12 @@ import numpy as np
 import torch
 
 from irap_data import Dataset, IGNORE_LABEL_INDEX, load_attribute_metadata
+from irap_data.metadata import index_road_sequences
 
-from .feats import pack_features, read_attribute_slices
+from .feats import get_segment_output_dirs, pack_features, read_attribute_slices
+
+# The base-model outputs that a sequence can carry.
+INPUT_TYPES = ("feats", "logits", "labels")
 
 
 def _load_json(p: str | Path):
@@ -22,53 +27,6 @@ def resolve_attribute_index(attribute: int | str, ordered_attrs: list[str]) -> i
     if attribute not in ordered_attrs:
         raise ValueError(f"Unknown attribute {attribute!r}. Available: {', '.join(ordered_attrs)}.")
     return ordered_attrs.index(attribute)
-
-
-def _build_label_map(
-    attribute_metadata_path: str | Path,
-    segment_id_to_road_data_path: str | Path,
-    attribute_value_mapping_path: str | Path | None,
-    ordered_attrs: list[str],
-) -> tuple[dict[str, list[int]], dict[str, int]]:
-    """Builds a mapping from segment ID to attribute class indices and counts classes per attribute.
-
-    An attribute a segment has no (mappable) value for gets `IGNORE_LABEL_INDEX`.
-
-    Args:
-        attribute_metadata_path: Path to `attribute_metadata.json`.
-        segment_id_to_road_data_path: Path to `segment_id_to_road_data.json`.
-        attribute_value_mapping_path: Optional path to attribute value remapping JSON.
-        ordered_attrs: Canonical list of attribute names.
-
-    Returns:
-        Tuple of `(segment_id_to_labels, attr_to_num_classes)`.
-    """
-    attr_meta = _load_json(attribute_metadata_path)
-    value_to_irap = attr_meta["attribute_value_to_irap_number"]
-    irap_to_value = {attr: {v: k for k, v in value_to_irap[attr].items()} for attr in ordered_attrs}
-    if attribute_value_mapping_path:
-        attribute_to_value_to_new_value = _load_json(attribute_value_mapping_path)
-    else:
-        attribute_to_value_to_new_value = {attr: {v: v for v in value_to_irap[attr].keys()} for attr in ordered_attrs}
-    new_to_class = {
-        attr: {nv: i for i, nv in enumerate(attribute_to_value_to_new_value[attr].values())} for attr in ordered_attrs
-    }
-    attr_to_num_classes = {attr: 1 + max(new_to_class[attr].values()) for attr in ordered_attrs}
-    seg2road = _load_json(segment_id_to_road_data_path)
-    seg_to_labels: dict[str, list[int]] = {}
-    for seg_id, road_data in seg2road.items():
-        attrs_irap = road_data.get("required_attributes", {})
-        labels: list[int] = []
-        for attr in ordered_attrs:
-            irap = attrs_irap.get(attr)
-            value = None if irap is None else irap_to_value[attr].get(irap)
-            if value is None:
-                labels.append(IGNORE_LABEL_INDEX)
-                continue
-            new_value = attribute_to_value_to_new_value[attr].get(value, value)
-            labels.append(new_to_class[attr][new_value])
-        seg_to_labels[seg_id] = labels
-    return seg_to_labels, attr_to_num_classes
 
 
 class DataSource(Protocol):
@@ -104,7 +62,8 @@ class PackedSegmentArray:
 
     def rows(self, segment_ids: list[str], columns: slice | None = None) -> np.ndarray:
         """The rows of `segment_ids`, in order; `columns` selects part of each row."""
-        indices = [self.segment_id_to_row[sid] for sid in segment_ids]
+        # An explicit integer dtype, since `np.array([])` is a float array, which cannot index.
+        indices = np.array([self.segment_id_to_row[sid] for sid in segment_ids], dtype=np.intp)
         return self.array[indices] if columns is None else self.array[indices, columns]
 
 
@@ -138,10 +97,6 @@ class LogitDataSource:
         self.store = store
         self.columns = columns
 
-    @property
-    def num_classes(self) -> int:
-        return self.columns.stop - self.columns.start
-
     def has_features(self, segment_id: str) -> bool:
         return self.store.has(segment_id)
 
@@ -161,10 +116,6 @@ class LabelDataSource:
 
     def __init__(self, store: PackedSegmentArray, columns: slice):
         self.logits = LogitDataSource(store, columns)
-
-    @property
-    def num_classes(self) -> int:
-        return self.logits.num_classes
 
     def has_features(self, segment_id: str) -> bool:
         return self.logits.has_features(segment_id)
@@ -216,27 +167,31 @@ class SeqEnhDataset(Dataset):
         seq_index: dict[str, tuple[str, int]],
         road_to_seq: dict[str, list[str]],
         context_offsets: Sequence[int],
-        target_label_map: dict[str, list[int]],
-        target_attribute_index: int,
+        targets: Sequence[int],
         class_count: int,
         feat_dim: int | None = None,
     ) -> None:
         context_offsets = validate_context_offsets(context_offsets)
+        if len(targets) != len(segment_id_list):
+            raise ValueError(f"There are {len(targets)} targets for {len(segment_id_list)}"
+                             f" segments.")
+        # One copy each, shared with `info`.
+        self.segment_ids = list(segment_id_list)
+        self.targets = list(targets)
         super().__init__(subset=subset,
                          info=dict(problem="classification", class_count=class_count,
                                    feat_dim=feat_dim,
                                    # Where the classified segment sits in the sequence. The
                                    # model reads its local context there, so it is published
                                    # rather than left to be guessed from the sequence length.
-                                   target_index=context_offsets.index(0)))
+                                   target_index=context_offsets.index(0),
+                                   # The classified segments and their class indices, in
+                                   # example order.
+                                   segment_ids=self.segment_ids, targets=self.targets))
         self.data_sources = data_sources
-        self.segment_ids = segment_id_list
-        # Optimization: convert lists to tuples if static
         self.seq_index = seq_index
         self.road_to_seq = road_to_seq
         self.context_offsets = list(context_offsets)
-        self.target_label_map = target_label_map
-        self.target_attribute_index = target_attribute_index
 
     def __len__(self) -> int:
         return len(self.segment_ids)
@@ -260,61 +215,33 @@ class SeqEnhDataset(Dataset):
         if len(input_data) == 1:
             (input_data,) = input_data.values()
 
-        y = int(self.target_label_map[sid][self.target_attribute_index])
-
-        return dict(data=input_data, target=torch.tensor(y, dtype=torch.int64), segment_id=sid)
+        return dict(data=input_data, target=torch.tensor(self.targets[idx], dtype=torch.int64),
+                    segment_id=sid)
 
 
 DEFAULT_CONTEXT_OFFSETS = tuple(range(-10, 11))
 
 
-def make_seq_enh_data(
-    *,
-    feat_dir: str | Path,
-    attribute: int | str,
-    context_offsets: Sequence[int] = DEFAULT_CONTEXT_OFFSETS,
-    metadata_dir: str | Path | None = None,
-    irap_home: str | Path | None = None,
-    attribute_value_mapping_path: str | Path | None = None,
-    input_types: Sequence[str] = ("feats",),
-    logit_dir: str | Path | None = None,
-):
-    """Constructs sequential enhancement train, val, and test datasets for an attribute.
+@dc.dataclass(frozen=True)
+class _SeqEnhInputs:
+    """The base model's outputs for one attribute and the metadata that windows are built from
+    (`_load_seq_enh_inputs`)."""
 
-    Every input the sequence carries is an *output* of the base per-segment classifier --
-    its features, its logits, or the class it predicted -- which is what this stage
-    refines. Ground truth enters only as the target, for the classified segment.
+    output_dir: Path
+    metadata_dir: Path
+    attribute_index: int
+    attribute_name: str
+    class_count: int
+    feat_dim: int | None
+    data_sources: dict[str, DataSource]
+    label_store: PackedSegmentArray
+    road_to_seq: dict[str, list[str]]
+    seq_index: dict[str, tuple[str, int]]
+    splits: dict[str, list[str]]
 
-    Args:
-        feat_dir: Directory containing extracted feature `.npy` files.
-        attribute: Attribute index (int) or attribute name (str).
-        context_offsets: Offsets, in segments along the road, of the smoothing window
-            around the classified segment. Must contain 0 and be strictly increasing;
-            defaults to a symmetric window of radius 10. Unrelated to the frame context
-            the base model itself sees: features are per segment.
-        metadata_dir: Explicit path to metadata directory.
-        irap_home: Optional IRAP home directory for locating metadata.
-        attribute_value_mapping_path: Optional path to attribute value remapping JSON.
-        input_types: Input modalities to load, any of `('feats', 'logits', 'labels')`.
-            More than one makes each example's `data` a mapping keyed by input type; a
-            single one yields a bare tensor.
-        logit_dir: Directory of extracted logits, required by the 'logits' and 'labels'
-            inputs. Written by `extract_features(..., logit_dir=...)`.
 
-    Returns:
-        LazyDict mapping split names ('train', 'val', 'test') to `SeqEnhDataset` instances.
-    """
-    context_offsets = validate_context_offsets(context_offsets)
-    known_input_types = ("feats", "logits", "labels")
-    if unknown := [t for t in input_types if t not in known_input_types]:
-        raise ValueError(f"Unknown input_types {unknown}; known: {list(known_input_types)}.")
-    needs_logits = any(t in input_types for t in ("logits", "labels"))
-    if needs_logits and logit_dir is None:
-        raise ValueError(
-            f"input_types={tuple(input_types)} needs the base model's logits, so `logit_dir`"
-            f" is required. It is written by `extract_features(..., logit_dir=...)`.")
-
-    # --- 1. Resolve Paths & Metadata ---
+def _resolve_metadata_dir(metadata_dir: str | Path | None,
+                          irap_home: str | Path | None) -> Path:
     if metadata_dir is None:
         import os
 
@@ -327,120 +254,205 @@ def make_seq_enh_data(
                 " $IRAP_HOME/IRAP_BIH_METADATA; IRAP-Vietnam colocates metadata with the"
                 " dataset directory).")
         metadata_dir = home / "IRAP_BIH_METADATA"
-    metadata_dir = Path(metadata_dir)
+    return Path(metadata_dir)
 
-    # --- 2. Load Common Metadata ---
+
+def _load_seq_enh_inputs(output_dir: str | Path, attribute: int | str,
+                         metadata_dir: Path, input_types: Sequence[str]) -> _SeqEnhInputs:
+    """Opens the base model's outputs of `input_types` for an attribute, and loads the road
+    sequences and the splits."""
+    if unknown := [t for t in input_types if t not in INPUT_TYPES]:
+        raise ValueError(f"Unknown input_types {unknown}; known: {list(INPUT_TYPES)}.")
+    output_dirs = get_segment_output_dirs(output_dir)
     road_to_seq = _load_json(metadata_dir / "road_id_to_segment_id_sequence.json")
-
     ordered_attrs, _ = load_attribute_metadata(metadata_dir)
-
     attribute_index = resolve_attribute_index(attribute, ordered_attrs)
-    attribute_name = ordered_attrs[attribute_index]
+    # The same indexing as for the evaluation sets of irap-eval.
+    seq_index = index_road_sequences(road_to_seq)
 
-    # --- 3. Build Label Map (for Targets & Label Input) ---
-    seg_to_labels, attr_to_num_classes = _build_label_map(
-        metadata_dir / "attribute_metadata.json",
-        metadata_dir / "segment_id_to_road_data.json",
-        attribute_value_mapping_path,
-        ordered_attrs,
-    )
+    # One memory-mapped store of each kind, shared by all splits, which differ only in their
+    # segments.
+    label_store = PackedSegmentArray(output_dirs.labels)
+    attribute_slices = read_attribute_slices(output_dirs.logits)
+    # The heads, the saved targets and the attribute names are matched by position, so they
+    # have to describe the same attributes.
+    if not len(attribute_slices) == label_store.dim == len(ordered_attrs):
+        raise RuntimeError(
+            f"The outputs in {Path(output_dir)} have logits of {len(attribute_slices)}"
+            f" attributes and targets of {label_store.dim}, but the metadata in {metadata_dir}"
+            f" has {len(ordered_attrs)} attributes. The outputs were extracted from a model or"
+            f" a dataset built for different attribute metadata.")
+    columns = slice(*attribute_slices[attribute_index])
+    class_count = columns.stop - columns.start
 
-    # --- 4. Build Sequence Index ---
-    seq_index = {}
-    for road_id, seg_seq in road_to_seq.items():
-        for i, sid in enumerate(seg_seq):
-            seq_index[sid] = (road_id, i)
-
-    # --- 5. Prepare Subsets ---
-    splits = _load_json(metadata_dir / "splits.json")
-    datasets = {}
-
-    # One source of each kind for all subsets: each memory-maps a packed store, and the
-    # subsets differ only in which segments they select.
     data_sources: dict[str, DataSource] = {}
     if "feats" in input_types:
-        data_sources["feats"] = FeatDataSource(PackedSegmentArray(feat_dir))
-    if needs_logits:
-        logit_store = PackedSegmentArray(logit_dir)
-        columns = slice(*read_attribute_slices(logit_dir)[attribute_index])
-        if "logits" in input_types:
-            data_sources["logits"] = LogitDataSource(logit_store, columns)
-        if "labels" in input_types:
-            data_sources["labels"] = LabelDataSource(logit_store, columns)
+        data_sources["feats"] = FeatDataSource(PackedSegmentArray(output_dirs.feats))
+    if "logits" in input_types or "labels" in input_types:
+        logit_store = PackedSegmentArray(output_dirs.logits)
+    if "logits" in input_types:
+        data_sources["logits"] = LogitDataSource(logit_store, columns)
+    if "labels" in input_types:
+        data_sources["labels"] = LabelDataSource(logit_store, columns)
     feat_dim = None if "feats" not in data_sources else data_sources["feats"].feat_dim
 
-    class_count = attr_to_num_classes[attribute_name]
-    for name in ("logits", "labels"):
-        # The head that produced the logits and the label map that produces the target have
-        # to describe the same class set; otherwise the inputs and the target for this
-        # attribute mean different things and nothing downstream would notice.
-        if name in data_sources and data_sources[name].num_classes != class_count:
+    return _SeqEnhInputs(
+        output_dir=Path(output_dir), metadata_dir=metadata_dir, attribute_index=attribute_index,
+        attribute_name=ordered_attrs[attribute_index], class_count=class_count,
+        feat_dim=feat_dim, data_sources=data_sources, label_store=label_store,
+        road_to_seq=road_to_seq, seq_index=seq_index,
+        splits=_load_json(metadata_dir / "splits.json"))
+
+
+def _make_split_dataset(inputs: _SeqEnhInputs, split: str, context_offsets: list[int], *,
+                        require_labeled_target: bool) -> SeqEnhDataset:
+    """Makes the sequential enhancement dataset of a split (see `make_seq_enh_data`). With
+    `require_labeled_target=False`, it also has the segments whose target is unlabeled.
+
+    Raises:
+        RuntimeError: If a target is not a class of the attribute, or no segment of a non-empty
+            split is left.
+    """
+    split_segment_ids = inputs.splits[split]
+    valid_ids, targets = [], []
+    # A window whose segments span splits would let a val/test segment be refined using
+    # the base model's predictions on its *training* neighbours, which are optimistically
+    # accurate. The original implementation requires one split per window, and so does this.
+    split_ids = set(split_segment_ids)
+    ids_with_outputs = [sid for sid in split_segment_ids if inputs.label_store.has(sid)]
+    targets_with_outputs = inputs.label_store.rows(
+        ids_with_outputs,
+        slice(inputs.attribute_index, inputs.attribute_index + 1))[:, 0].tolist()
+    # Segments are dropped silently one by one, so the reasons are counted and
+    # reported when a subset ends up empty.
+    reason_to_num_dropped = dict(no_outputs=len(split_segment_ids) - len(ids_with_outputs),
+                                 target_attribute_unlabeled=0,
+                                 not_in_road_sequence=0, context_out_of_range=0,
+                                 context_outside_split=0, missing_features=0)
+    for sid, target in zip(ids_with_outputs, targets_with_outputs):
+        if target == IGNORE_LABEL_INDEX:
+            if require_labeled_target:
+                reason_to_num_dropped["target_attribute_unlabeled"] += 1
+                continue
+        elif not 0 <= target < inputs.class_count:
             raise RuntimeError(
-                f"The base model's head for {attribute_name!r} has"
-                f" {data_sources[name].num_classes} classes, but the metadata in"
-                f" {metadata_dir} gives it {class_count}. The logits in {Path(logit_dir)} were"
-                f" extracted from a model built for different attribute metadata.")
+                f"Segment {sid!r} has the target {target} for {inputs.attribute_name!r}, but the"
+                f" base model's head has {inputs.class_count} classes. The outputs in"
+                f" {inputs.output_dir} were extracted from a model and a dataset with"
+                f" different classes.")
+        if sid not in inputs.seq_index:
+            reason_to_num_dropped["not_in_road_sequence"] += 1
+            continue
+        road_id, idx = inputs.seq_index[sid]
+        seq = inputs.road_to_seq[road_id]
+        indices = [idx + off for off in context_offsets]
+        if min(indices) < 0 or max(indices) >= len(seq):
+            reason_to_num_dropped["context_out_of_range"] += 1
+            continue
 
-    for subset in ["train", "val", "test"]:
-        valid_ids = []
-        # A window whose segments span splits would let a val/test segment be refined using
-        # the base model's predictions on its *training* neighbours, which are optimistically
-        # accurate. The original implementation requires one split per window; so does this.
-        split_ids = set(splits[subset])
-        # Segments are dropped silently one by one, so the reasons are counted and
-        # reported when a subset ends up empty.
-        num_dropped = dict(no_road_data=0, target_attribute_unlabeled=0,
-                           not_in_road_sequence=0, context_out_of_range=0,
-                           context_outside_split=0, missing_features=0)
-        for sid in splits[subset]:
-            if sid not in seg_to_labels:
-                num_dropped["no_road_data"] += 1
-                continue
-            if seg_to_labels[sid][attribute_index] == IGNORE_LABEL_INDEX:
-                num_dropped["target_attribute_unlabeled"] += 1
-                continue
-            if sid not in seq_index:
-                num_dropped["not_in_road_sequence"] += 1
-                continue
-            road_id, idx = seq_index[sid]
-            seq = road_to_seq[road_id]
-            indices = [idx + off for off in context_offsets]
-            if min(indices) < 0 or max(indices) >= len(seq):
-                num_dropped["context_out_of_range"] += 1
-                continue
+        context_ids = [seq[i] for i in indices]
+        if not all(cid in split_ids for cid in context_ids):
+            reason_to_num_dropped["context_outside_split"] += 1
+            continue
 
-            context_ids = [seq[i] for i in indices]
-            if not all(cid in split_ids for cid in context_ids):
-                num_dropped["context_outside_split"] += 1
-                continue
+        if not all(source.has_features(cid)
+                   for source in inputs.data_sources.values() for cid in context_ids):
+            reason_to_num_dropped["missing_features"] += 1
+            continue
 
-            if not all(source.has_features(cid)
-                       for source in data_sources.values() for cid in context_ids):
-                num_dropped["missing_features"] += 1
-                continue
+        valid_ids.append(sid)
+        targets.append(target)
 
-            valid_ids.append(sid)
+    if len(valid_ids) == 0 and len(split_segment_ids) > 0:
+        raise RuntimeError(
+            f"All {len(split_segment_ids)} segments of the split {split!r} were dropped for the"
+            f" attribute {inputs.attribute_name!r} (index {inputs.attribute_index}). Dropped per"
+            f" reason: " + ", ".join(f"{k}={v}" for k, v in reason_to_num_dropped.items())
+            + f". metadata_dir={inputs.metadata_dir}, output_dir={inputs.output_dir},"
+            f" context_offsets={tuple(context_offsets)}.")
 
-        if len(valid_ids) == 0 and len(splits[subset]) > 0:
-            raise RuntimeError(
-                f"make_seq_enh_data: all {len(splits[subset])} segments of subset '{subset}' were"
-                f" dropped for attribute {attribute_name!r} (index {attribute_index}). Dropped per"
-                f" reason: " + ", ".join(f"{k}={v}" for k, v in num_dropped.items())
-                + f". metadata_dir={metadata_dir}, feat_dir={Path(feat_dir)},"
-                f" context_offsets={tuple(context_offsets)}.")
+    return SeqEnhDataset(
+        subset=split,
+        data_sources=inputs.data_sources,
+        segment_id_list=valid_ids,
+        seq_index=inputs.seq_index,
+        road_to_seq=inputs.road_to_seq,
+        context_offsets=context_offsets,
+        targets=targets,
+        class_count=inputs.class_count,
+        feat_dim=inputs.feat_dim,
+    )
 
-        # The same source objects for every subset; the subsets differ only in `valid_ids`.
-        datasets[subset] = SeqEnhDataset(
-            subset=subset,
-            data_sources=data_sources,
-            segment_id_list=valid_ids,
-            seq_index=seq_index,
-            road_to_seq=road_to_seq,
-            context_offsets=context_offsets,
-            target_label_map=seg_to_labels,
-            target_attribute_index=attribute_index,
-            class_count=class_count,
-            feat_dim=feat_dim,
-        )
 
-    return datasets
+def make_seq_enh_data(
+    *,
+    output_dir: str | Path,
+    attribute: int | str,
+    context_offsets: Sequence[int] = DEFAULT_CONTEXT_OFFSETS,
+    metadata_dir: str | Path | None = None,
+    irap_home: str | Path | None = None,
+    input_types: Sequence[str] = ("feats",),
+):
+    """Constructs sequential enhancement train, val, and test datasets for an attribute.
+
+    Every input the sequence carries is an *output* of the base per-segment classifier –
+    its features, its logits, or the class it predicted – which is what this stage
+    refines. Ground truth enters only as the target, for the classified segment, which is
+    saved with the outputs (`extract_features`).
+
+    A segment of a split is an example if its target is labeled and every segment of its
+    window is in the same split and has outputs.
+
+    Args:
+        output_dir: Directory of the base model's per-segment outputs and targets, as
+            `extract_features` writes them to `get_segment_output_dirs(output_dir)`.
+        attribute: Attribute index (int) or attribute name (str).
+        context_offsets: Offsets, in segments along the road, of the smoothing window
+            around the classified segment. Must contain 0 and be strictly increasing.
+            Defaults to a symmetric window of radius 10. Unrelated to the frame context
+            the base model itself sees: features are per segment.
+        metadata_dir: Explicit path to metadata directory, for the splits, the road
+            sequences and the attribute names.
+        irap_home: Optional IRAP home directory for locating metadata.
+        input_types: Input modalities to load, any of `INPUT_TYPES`.
+            More than one makes each example's `data` a mapping keyed by input type, and a
+            single one yields a bare tensor.
+
+    Returns:
+        Dictionary mapping split names ('train', 'val', 'test') to `SeqEnhDataset` instances.
+    """
+    context_offsets = validate_context_offsets(context_offsets)
+    inputs = _load_seq_enh_inputs(output_dir, attribute,
+                                  _resolve_metadata_dir(metadata_dir, irap_home), input_types)
+    return {split: _make_split_dataset(inputs, split, context_offsets,
+                                       require_labeled_target=True)
+            for split in ("train", "val", "test")}
+
+
+def make_seq_enh_prediction_data(
+    *,
+    output_dir: str | Path,
+    attribute: int | str,
+    splits: Sequence[str],
+    context_offsets: Sequence[int],
+    metadata_dir: str | Path,
+    input_types: Sequence[str],
+) -> dict[str, SeqEnhDataset]:
+    """Makes the datasets of the segments of `splits` that a sequential enhancement model of an
+    attribute can predict: those of `make_seq_enh_data`, and also those with an unlabeled
+    target (`IGNORE_LABEL_INDEX`).
+
+    Args:
+        output_dir, attribute, context_offsets, metadata_dir, input_types: See
+            `make_seq_enh_data`. The outputs may be of other datasets than those that the model
+            was trained on, e.g. with the segments that lack a label of an attribute.
+        splits: Splits of `splits.json`.
+
+    Returns:
+        Split -> its `SeqEnhDataset`.
+    """
+    context_offsets = validate_context_offsets(context_offsets)
+    inputs = _load_seq_enh_inputs(output_dir, attribute, Path(metadata_dir), input_types)
+    return {split: _make_split_dataset(inputs, split, context_offsets,
+                                       require_labeled_target=False)
+            for split in splits}

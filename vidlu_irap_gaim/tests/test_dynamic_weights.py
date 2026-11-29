@@ -14,9 +14,11 @@ import numpy as np
 import pytest
 import torch
 
+from vidlu.metrics import ClassificationMetrics
 from vidlu_irap_gaim.training.dynamic_weights import (
-    DynamicBalancedRecallWeights, compute_attr_to_class_occurrence_counts,
-    _calculate_attr_to_class_weights, INVERSE_FREQUENCY_FOR_ABSENT_CLASS)
+    DynamicBalancedRecallWeights, SingleAttributeClassWeights,
+    compute_attr_to_class_occurrence_counts, compute_class_occurrence_counts_of_targets,
+    compute_class_recalls, _calculate_attr_to_class_weights, INVERSE_FREQUENCY_FOR_ABSENT_CLASS)
 
 IGNORE = -1
 
@@ -353,6 +355,7 @@ def test_a_checkpoint_of_other_attributes_is_rejected():
     with pytest.raises(ValueError, match="this run weights"):
         extension.load_state_dict({"attr_to_class_weights": {}})
 
+
 def test_a_loss_without_class_weight_support_raises():
     extension = DynamicBalancedRecallWeights(attrs_to_include=("Attr",))
     trainer = _StubTrainer(dict(train=_one_attribute_dataset([0, 1], num_classes=2),
@@ -361,3 +364,91 @@ def test_a_loss_without_class_weight_support_raises():
     trainer.loss = object()
     with pytest.raises(TypeError, match="set_attrs_idx"):
         extension.initialize(trainer)
+
+
+# Single-attribute weights ########################################################
+
+def test_class_recalls_are_1_for_a_class_without_examples():
+    stats = dict(tp=torch.tensor([2, 0, 0]), actual=torch.tensor([4, 3, 0]))
+    assert compute_class_recalls(stats).tolist() == [0.5, 0.0, 1.0]
+
+
+def test_targets_outside_the_classes_are_rejected():
+    for targets in ([0, 2], [IGNORE, 0]):
+        with pytest.raises(ValueError, match="outside"):
+            compute_class_occurrence_counts_of_targets([targets], 2)
+
+
+class _SingleAttributeStubLoss:
+    def __init__(self):
+        self.class_weights = None
+
+    def set_class_weights(self, class_weights):
+        self.class_weights = class_weights
+
+
+def _single_attribute_dataset(targets, num_classes):
+    return SimpleNamespace(info=SimpleNamespace(targets=targets, class_count=num_classes))
+
+
+def _initialized_single_attribute(weighting, *, true_positives=(3, 0), actual=(3, 1),
+                                  extra_train_targets=None):
+    """Initializes the extension on training targets [0, 0, 0, 1], whose inverse frequencies
+    are 4/3 and 4, with a validation metric that has the given recalls."""
+    data = dict(train=_single_attribute_dataset([0, 0, 0, 1], 2),
+                val=_single_attribute_dataset([0, 0, 0, 1], 2))
+    if extra_train_targets is not None:
+        data["train_other"] = _single_attribute_dataset(extra_train_targets, 2)
+    metric = ClassificationMetrics(class_count=2)
+    metric.cm = _StubMetric._confusion_matrix(list(true_positives), list(actual))
+    trainer = _StubTrainer(data, [metric])
+    trainer.loss = _SingleAttributeStubLoss()
+    extension = SingleAttributeClassWeights(weighting)
+    extension.initialize(trainer)
+    return extension, trainer
+
+
+def test_inverse_frequency_weights_stay_fixed():
+    extension, trainer = _initialized_single_attribute("inverse_frequency")
+    assert trainer.loss.class_weights.tolist() == pytest.approx([4 / 3, 4.0])
+    trainer.evaluation.epoch_completed.fire("val")
+    assert trainer.loss.class_weights.tolist() == pytest.approx([4 / 3, 4.0])
+    assert extension.state_dict() == {}
+
+
+def test_single_attribute_counts_are_pooled_over_every_train_split():
+    _, trainer = _initialized_single_attribute("inverse_frequency", extra_train_targets=[1, 1])
+    assert trainer.loss.class_weights.tolist() == pytest.approx([2.0, 2.0])
+
+
+def test_balanced_recall_weights_follow_the_validation_recalls():
+    extension, trainer = _initialized_single_attribute("balanced_recall")
+    # Before any evaluation, the recalls of a random classifier (1/2).
+    initial = [f * 0.5 + math.sqrt(f) * 0.5 for f in (4 / 3, 4.0)]
+    assert trainer.loss.class_weights.tolist() == pytest.approx(initial)
+    trainer.evaluation.epoch_completed.fire("test")  # not the validation split
+    assert trainer.loss.class_weights.tolist() == pytest.approx(initial)
+    trainer.evaluation.epoch_completed.fire("val")  # recalls 1 and 0
+    assert trainer.loss.class_weights.tolist() == pytest.approx([math.sqrt(4 / 3), 4.0])
+    assert extension.class_weights is trainer.loss.class_weights
+
+
+def test_balanced_recall_weights_are_restored_from_the_state():
+    trained, trainer = _initialized_single_attribute("balanced_recall")
+    trainer.evaluation.epoch_completed.fire("val")
+    resumed, resumed_trainer = _initialized_single_attribute("balanced_recall")
+    resumed.load_state_dict(trained.state_dict())
+    assert resumed_trainer.loss.class_weights.tolist() == pytest.approx([math.sqrt(4 / 3), 4.0])
+    with pytest.raises(ValueError, match="weights for 3"):
+        resumed.load_state_dict({"class_weights": torch.ones(3)})
+
+
+def test_single_attribute_weights_need_a_loss_that_takes_them():
+    data = dict(train=_single_attribute_dataset([0, 1], 2),
+                val=_single_attribute_dataset([0, 1], 2))
+    trainer = _StubTrainer(data, [])
+    trainer.loss = object()
+    with pytest.raises(TypeError, match="set_class_weights"):
+        SingleAttributeClassWeights("inverse_frequency").initialize(trainer)
+    with pytest.raises(ValueError, match="Unknown weighting"):
+        SingleAttributeClassWeights("recall")

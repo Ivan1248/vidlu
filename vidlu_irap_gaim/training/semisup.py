@@ -4,15 +4,15 @@ This module provides components to enable semi-supervised learning with IRAP
 datasets, leveraging vidlu's existing SemisupConsStep infrastructure.
 """
 
-import typing as T
-from functools import partial
+import hashlib
+import math
 from pathlib import Path
-import random
 
 import torch
 import numpy as np
 
 from vidlu.modules.losses import kl_div_ll
+from irap_data import Dataset
 from irap_data.lazy_dict import LazyDict
 
 
@@ -78,9 +78,10 @@ def make_semisup_data(
         base_data: Dataset dict from a make_*_data factory (e.g.
             ``make_bh_data()`` / ``make_vietnam_data()``), providing
             ``train`` / ``val`` / ``test`` (and optionally ``unlabeled_train``).
+            ``train`` must be an ``IRAPDataset``.
         labeled_ratio: Fraction of training data to use as labeled (0.0-1.0).
-            Required for the synthetic-split path; ignored when a real
-            unlabeled split is used.
+            The synthetic-split path needs exactly one of it and ``labeled_size``;
+            both are ignored when a real unlabeled split is used.
         labeled_size: Number of labeled samples (alternative to labeled_ratio).
         use_all_as_unlabeled: Synthetic-split path only. If True, use the full
             training set as unlabeled in addition to the labeled split.
@@ -100,31 +101,56 @@ def make_semisup_data(
         return LazyDict(train=ds["train"], train_u=ds["unlabeled_train"],
                         val=ds["val"], test=ds["test"])
 
-    train_ds = ds["train"]
+    train = ds["train"]
+    if (labeled_ratio is None) == (labeled_size is None):
+        raise ValueError("Exactly one of labeled_ratio and labeled_size must be given.")
+    # Rounded as by `Dataset.split`, so that the subsets have the examples of
+    # `permute(seed=seed).split(ratio=labeled_ratio)`, to which existing pseudo-label files are
+    # aligned.
+    num_labeled = labeled_size if labeled_size is not None else round(labeled_ratio * len(train))
+    print(f"Using {num_labeled} of the {len(train)} train examples as labeled.")
 
-    if labeled_ratio is None and labeled_size is None:
-        raise ValueError("Either labeled_ratio or labeled_size must be provided.")
-    if labeled_size is not None:
-        labeled_ratio = labeled_size / len(train_ds)
-        print(f"Using labeled_size={labeled_size} -> labeled_ratio={labeled_ratio}")
-    if labeled_ratio is not None:
-        labeled_size = int(labeled_ratio * len(train_ds) + 0.5)
-        print(f"Using labeled_ratio={labeled_ratio} -> labeled_size={labeled_size}")
-
+    segment_ids = train.segment_ids
     if shuffle:
-        train_ds = train_ds.permute(seed=seed)
-    if use_all_as_unlabeled:
-        train_l, _ = train_ds.split(ratio=labeled_ratio)
-        train_u = ds["train"]
-    else:
-        train_l, train_u = train_ds.split(ratio=labeled_ratio)
+        segment_ids = [segment_ids[i] for i in train.permute(seed=seed).indices]
+    # Each subset gets an `info` that describes its examples, for the class priors taken from it.
+    train_l = train.restrict_to_segments(segment_ids[:num_labeled])
+    train_u = train if use_all_as_unlabeled else train.restrict_to_segments(
+        segment_ids[num_labeled:])
     return LazyDict(train=train_l, train_u=train_u, val=ds["val"], test=ds["test"])
+
+
+def make_labeled_subset_data(
+    base_data: dict,
+    *,
+    labeled_ratio: float | None = None,
+    labeled_size: int | None = None,
+    seed: int = 42,
+    shuffle: bool = True,
+    prefer_real_unlabeled: bool = True,
+) -> dict:
+    """The data of `make_semisup_data` with the same arguments, with `train_u` renamed to
+    `unlabeled`, for training only on the labeled part, e.g. a pseudo-label teacher or a
+    supervised baseline.
+
+    `run.py train` trains on every split whose name starts with "train", and a supervised step
+    concatenates their batches, so it would also train on the labels of `train_u`. `unlabeled`
+    is not trained on, but is there to generate pseudo-labels for.
+
+    Returns:
+        Dict with keys ``'train'``, ``'unlabeled'``, ``'val'``, ``'test'``.
+    """
+    data = make_semisup_data(base_data, labeled_ratio=labeled_ratio, labeled_size=labeled_size,
+                             seed=seed, shuffle=shuffle,
+                             prefer_real_unlabeled=prefer_real_unlabeled)
+    return LazyDict(train=data["train"], unlabeled=data["train_u"], val=data["val"],
+                    test=data["test"])
 
 
 def make_pseudo_labeled_data(
     base_data: dict,
     *,
-    pseudo_labels_path: T.Union[str, Path, None] = None,
+    pseudo_labels_path: str | Path | None = None,
     labeled_ratio: float | None = None,
     labeled_size: int | None = None,
     seed: int = 42,
@@ -156,112 +182,136 @@ def make_pseudo_labeled_data(
     return base
 
 
+def get_log_odds_and_predictions(
+    logits_tuple: tuple[torch.Tensor, ...],
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The confidence and the predicted class of each (example, attribute).
+
+    The confidence is the log-odds `log(p / (1 - p))` of the maximum probability `p` of the
+    temperature-scaled softmax, computed in float32. It increases with `p`
+    (`p = sigmoid(log_odds)`), but unlike `p` and `log p`, which saturate at 1 and 0 in float32
+    for logit margins above about 17, it still ranks confident predictions.
+
+    Args:
+        logits_tuple: (B, K_i) logits of each of the A attributes, K_i >= 2.
+        temperature: Softmax temperature. >1 flattens, <1 sharpens the distribution.
+
+    Returns:
+        (B, A) float32 log-odds and (B, A) int64 predicted classes.
+    """
+    log_odds, predictions = [], []
+    for logits in logits_tuple:
+        scaled = logits.float() / temperature
+        top, argmax = scaled.max(dim=1)
+        others = scaled.scatter(1, argmax[:, None], -math.inf)
+        log_odds.append(top - torch.logsumexp(others, dim=1))
+        predictions.append(argmax)
+    return torch.stack(log_odds, dim=1), torch.stack(predictions, dim=1)
+
+
+def select_above_threshold(log_odds: torch.Tensor, conf_thresh: float) -> torch.Tensor:
+    """Keeps the predictions whose maximum probability `sigmoid(log_odds)` exceeds `conf_thresh`.
+
+    Args:
+        log_odds: (N, A) log-odds (see `get_log_odds_and_predictions`).
+        conf_thresh: The maximum probability a prediction has to exceed, for all attributes.
+
+    Returns:
+        (N, A) bool mask, True for a kept prediction.
+    """
+    return torch.sigmoid(log_odds) > conf_thresh
+
+
 def get_hard_pseudo_labels(
     logits_tuple: tuple[torch.Tensor, ...],
     temperature: float = 1.0,
-    conf_thresh: T.Union[float, dict[int, float]] = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert multi-attribute logit tuple to hard pseudo-labels with confidence masking.
+    conf_thresh: float = 0.0,
+) -> torch.Tensor:
+    """Hard pseudo-labels of the predictions whose probability exceeds a threshold (see
+    `select_above_threshold`).
 
     Args:
-        logits_tuple: Tuple of (B, K_i) logit tensors, length A (num attributes).
-        temperature: Temperature for softmax scaling. >1 flattens, <1 sharpens confidence.
-        conf_thresh: Confidence threshold(s). Can be:
-            - float: Single global threshold applied to all attributes (fixed mode)
-            - dict: Per-attribute thresholds, mapping attr_idx -> float (adaptive mode)
+        logits_tuple: (B, K_i) logits of each of the A attributes.
+        temperature: See `get_log_odds_and_predictions`.
+        conf_thresh: See `select_above_threshold`.
 
     Returns:
-        labels: (B, A) int64 tensor, -1 where max_prob <= threshold for that attribute
-        mask:   (B, A) bool tensor, True where label is valid
+        (B, A) int64 predicted classes, -1 where the maximum probability is at most
+        `conf_thresh`.
     """
-    B = logits_tuple[0].shape[0]
-    device = logits_tuple[0].device
-    A = len(logits_tuple)
-    labels = torch.full((B, A), -1, dtype=torch.long, device=device)
-    mask = torch.zeros((B, A), dtype=torch.bool, device=device)
-
-    for i, logits in enumerate(logits_tuple):
-        scaled = logits / temperature if temperature != 1.0 else logits
-        probs = torch.softmax(scaled, dim=1)
-        max_prob, argmax = probs.max(dim=1)
-
-        # Get threshold for this attribute (adaptive or fixed)
-        thresh = conf_thresh[i] if isinstance(conf_thresh, dict) else conf_thresh
-
-        valid = max_prob > thresh
-        labels[:, i] = torch.where(valid, argmax, torch.full_like(argmax, -1))
-        mask[:, i] = valid
-
-    return labels, mask
+    log_odds, predictions = get_log_odds_and_predictions(logits_tuple, temperature)
+    return torch.where(select_above_threshold(log_odds, conf_thresh), predictions, -1)
 
 
-def update_adaptive_thresholds(
-    logits_tuple: tuple[torch.Tensor, ...],
-    thresholds: dict[int, float],
-    ema_momentum: float = 0.999,
-    aggregation_fn: T.Callable[[torch.Tensor], float] | None = None,
-) -> dict[int, float]:
-    """Update per-attribute confidence thresholds using exponential moving average (MC-PanDA++ style).
+def select_class_balanced(
+    predictions: np.ndarray,
+    confidences: np.ndarray,
+    kept_fraction: float,
+) -> np.ndarray:
+    """Keeps the most confident predictions of each attribute and predicted class.
 
-    This allows threshold tau_a to adapt to the evolving confidence distribution of each attribute,
-    automatically handling class imbalance within attributes. Each attribute may have different
-    dominant/rare class distributions.
+    As in class-balanced self-training (CBST, Zou et al., ECCV 2018), the
+    `ceil(kept_fraction * n)` most confident of the `n` examples predicted as a class are kept.
+    A single confidence
+    threshold would instead keep mostly the classes the teacher is most confident about, which
+    are usually the frequent ones. Rounding up keeps at least one example of every predicted
+    class. Selecting by rank rather than by a quantile threshold keeps the fraction exact when
+    confidences tie, e.g. when probabilities saturate at 1. Ties are broken by example order.
 
     Args:
-        logits_tuple: Tuple of (B, K_i) logit tensors from teacher on clean unlabeled data.
-        thresholds: Current per-attribute thresholds dict, mapping attr_idx -> float.
-        ema_momentum: EMA momentum (alpha in Eq. 5 of MC-PanDA++). Higher = slower updates.
-        aggregation_fn: Function to aggregate confidence scores per attribute (default: 75th percentile).
-                       Called as aggregation_fn(confidences_array) -> scalar.
+        predictions: (N, A) predicted classes.
+        confidences: (N, A) confidences, e.g. log-odds (see `get_log_odds_and_predictions`).
+        kept_fraction: The fraction of the examples of each predicted class to keep, in (0, 1].
 
     Returns:
-        Updated thresholds dict.
+        (N, A) bool mask, True for a kept prediction.
     """
-    if aggregation_fn is None:
-        aggregation_fn = lambda arr: torch.quantile(arr, 0.75).item()
-
-    updated = {}
-    for i, logits in enumerate(logits_tuple):
-        probs = torch.softmax(logits, dim=1)
-        max_probs = probs.max(dim=1).values  # (B,)
-
-        # Aggregate confidence for this attribute (e.g., 75th percentile)
-        delta = aggregation_fn(max_probs)
-
-        # EMA update: tau_a^n = alpha * tau_a^(n-1) + (1 - alpha) * delta_a^n
-        old_thresh = thresholds.get(i, 0.0)
-        new_thresh = ema_momentum * old_thresh + (1 - ema_momentum) * delta
-        updated[i] = new_thresh
-
-    return updated
+    if not 0 < kept_fraction <= 1:
+        raise ValueError(f"kept_fraction must be in (0, 1], not {kept_fraction}.")
+    if predictions.shape != confidences.shape:
+        raise ValueError(f"The shapes of the predictions {predictions.shape} and the confidences"
+                         f" {confidences.shape} differ.")
+    mask = np.zeros(predictions.shape, dtype=bool)
+    for attr_index in range(predictions.shape[1]):
+        for class_index in np.unique(predictions[:, attr_index]):
+            indices = np.flatnonzero(predictions[:, attr_index] == class_index)
+            num_kept = math.ceil(kept_fraction * len(indices))
+            order = np.argsort(-confidences[indices, attr_index], kind="stable")
+            mask[indices[order[:num_kept]], attr_index] = True
+    return mask
 
 
-class PseudoLabeledDataset:
-    """Wraps a dataset and replaces its `target` field with stored pseudo-labels.
+class PseudoLabeledDataset(Dataset):
+    """A dataset whose `target` fields are replaced with stored pseudo-labels.
+
+    It keeps the `info` of the wrapped dataset.
 
     Args:
-        dataset: Underlying unlabeled dataset (IRAPDataset or similar).
-        pseudo_labels: Path to .npz file (with 'labels' array of shape (N, A),
-                       int16, -1 for masked) or a (N, A) numpy array directly.
+        dataset: The unlabeled dataset, with `info.segment_ids` in example order, e.g. `train_u`
+            of `make_semisup_data`.
+        pseudo_labels_path: An .npz file with `labels`, an (N, A) array with -1 for a prediction
+            that is not kept, and the `segment_ids` of its rows.
 
-    The .npz is produced by tools/generate_pseudo_labels.py.
+    Raises:
+        ValueError: If the file has no `segment_ids`, or they are not `dataset.info.segment_ids`.
     """
 
-    def __init__(self, dataset, pseudo_labels: T.Union[str, Path, np.ndarray]):
-        self._dataset = dataset
-        if isinstance(pseudo_labels, (str, Path)):
-            npz = np.load(pseudo_labels, allow_pickle=False)
-            arr = npz['labels']
-            if len(arr) != len(dataset):
-                raise ValueError(f"Pseudo-label count {len(arr)} != dataset size {len(dataset)}")
-            self._labels = arr  # (N, A) int16
-        else:
-            self._labels = np.asarray(pseudo_labels)
+    def __init__(self, dataset, pseudo_labels_path: str | Path):
+        with np.load(pseudo_labels_path, allow_pickle=False) as npz:
+            if "segment_ids" not in npz.files:
+                raise ValueError(f"{pseudo_labels_path} has no segment_ids, so the pseudo-labels"
+                                 f" cannot be matched to the examples.")
+            labels, segment_ids = npz["labels"], npz["segment_ids"].tolist()
+        if segment_ids != list(dataset.info.segment_ids):
+            raise ValueError(
+                f"The pseudo-labels of {pseudo_labels_path} are for other segments than the"
+                f" {len(dataset)} examples of the dataset, or in another order: they were"
+                f" generated on a different split, e.g. with another labeled_ratio or seed.")
+        digest = hashlib.sha1(labels.tobytes()).hexdigest()[:8]
+        super().__init__(name=f"pseudo_labels_{digest}", data=dataset)
+        self.labels = labels
 
-    def __len__(self):
-        return len(self._dataset)
-
-    def __getitem__(self, idx):
-        record = self._dataset[idx]
-        pseudo_target = torch.from_numpy(self._labels[idx].astype(np.int64))
-        return type(record)(record, target=pseudo_target)
+    def get_example(self, idx):
+        record = self.data[idx]
+        return type(record)(record, target=torch.from_numpy(self.labels[idx].astype(np.int64)))

@@ -6,6 +6,7 @@ from .dataset import (
     LabelDataSource,
     LogitDataSource,
     make_seq_enh_data,
+    make_seq_enh_prediction_data,
 )
 from .models import (
     GeneralLSTMModel,
@@ -13,5 +14,19 @@ from .models import (
     IdentityEncoder,
     LabelEmbeddingEncoder,
 )
-from .feats import export_feats, extract_features, pack_features
-from .pipeline import train_seq_enh, summarize_multi_attribute
+from .feats import (
+    SegmentOutputDirs,
+    export_feats,
+    extract_features,
+    get_segment_output_dirs,
+    pack_features,
+)
+from .configurations import (
+    KACAN_CODE_41_SEQ_ENH,
+    KACAN_CODE_SEQ_ENH,
+    KACAN_PAPER_SEQ_ENH,
+    LSTMOptions,
+    SeqEnhConfiguration,
+)
+from .pipeline import (extract_seq_enh_outputs, summarize_multi_attribute, train_seq_enh,
+                       write_seq_enh_predictions)

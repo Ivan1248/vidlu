@@ -33,6 +33,8 @@ CUDA_VISIBLE_DEVICES=0 IRAP_HOME=~/projects/irap_home python scripts/run.py trai
 
 ## Consistency (Ph20)
 
+Caveat: runs of these commands before 2026-11-29 used a `ph20_attack` that took the frame axis of the `(B, S, 3, H, W)` batches for the colour channels, so it mixed the frames of each example instead of perturbing each frame.
+
 ```bash
 # 1/128 (1636 labeled)
 CUDA_VISIBLE_DEVICES=0 IRAP_HOME=~/projects/irap_home python scripts/run.py train \
@@ -76,13 +78,14 @@ CUDA_VISIBLE_DEVICES=4 IRAP_HOME=~/projects/irap_home python scripts/run.py trai
 ## Pseudo-label (on-the-fly)
 
 Teacher is trained on the same labeled subset. Student uses on-the-fly pseudo-labels from the
-frozen teacher checkpoint.
+frozen teacher checkpoint. The teacher's data is `make_labeled_subset_data`, whose only `train*`
+split is the labeled part (see its docstring).
 
 ```bash
 # 1/128 (1636 labeled)
 CUDA_VISIBLE_DEVICES=0 IRAP_HOME=~/projects/irap_home \
 python scripts/run_pseudolabel_pipeline.py \
-  --data-supervised "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/128,shuffle=False)" \
+  --data-supervised "irap_gaim.make_labeled_subset_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/128,shuffle=False)" \
   --data-semisup "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/128,use_all_as_unlabeled=True,shuffle=False)" \
   --trainer-supervised "irap_gaim.irap_local_rec_trainer_nofreeze,epoch_count=1280,eval_count=10" \
   --trainer-pseudolabel "irap_gaim.irap_pseudo_label_trainer_nofreeze,train_step=irap_gaim.MultiAttributePseudoLabelStep(pre_trained_teacher='{teacher_path}',conf_thresh={conf_thresh},temperature={temperature}),epoch_count=1280,eval_count=10" \
@@ -92,7 +95,7 @@ python scripts/run_pseudolabel_pipeline.py \
 # 1/64 (3273 labeled)
 CUDA_VISIBLE_DEVICES=4 IRAP_HOME=~/projects/irap_home \
 python scripts/run_pseudolabel_pipeline.py \
-  --data-supervised "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/64,shuffle=False)" \
+  --data-supervised "irap_gaim.make_labeled_subset_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/64,shuffle=False)" \
   --data-semisup "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/64,use_all_as_unlabeled=True,shuffle=False)" \
   --trainer-supervised "irap_gaim.irap_local_rec_trainer_nofreeze,epoch_count=640,eval_count=10" \
   --trainer-pseudolabel "irap_gaim.irap_pseudo_label_trainer_nofreeze,train_step=irap_gaim.MultiAttributePseudoLabelStep(pre_trained_teacher='{teacher_path}',conf_thresh={conf_thresh},temperature={temperature}),epoch_count=640,eval_count=10" \
@@ -102,7 +105,7 @@ python scripts/run_pseudolabel_pipeline.py \
 # 1/16 (13091 labeled)
 CUDA_VISIBLE_DEVICES=4 IRAP_HOME=~/projects/irap_home \
 python scripts/run_pseudolabel_pipeline.py \
-  --data-supervised "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/16,shuffle=False)" \
+  --data-supervised "irap_gaim.make_labeled_subset_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/16,shuffle=False)" \
   --data-semisup "irap_gaim.make_semisup_data(irap_gaim.make_bh_data(use_ncontext_filter=True), labeled_ratio=1/16,use_all_as_unlabeled=True,shuffle=False)" \
   --trainer-supervised "irap_gaim.irap_local_rec_trainer_nofreeze,epoch_count=160,eval_count=10" \
   --trainer-pseudolabel "irap_gaim.irap_pseudo_label_trainer_nofreeze,train_step=irap_gaim.MultiAttributePseudoLabelStep(pre_trained_teacher='{teacher_path}',conf_thresh={conf_thresh},temperature={temperature}),epoch_count=160,eval_count=10" \

@@ -5,6 +5,8 @@ import torch
 from torch import nn
 from torch.nn import init
 
+from irap_data import compute_frame_presence
+
 import vidlu.modules.elements as E
 
 from .encoders import AttentionBlock, FrameEncoder, TrainabilityMode
@@ -53,6 +55,62 @@ def build_attention_blocks(
     return nn.ModuleList([AttentionBlock(per_frame_attn_dim) for _ in class_counts])
 
 
+class MissingFrameEmbedding(nn.Module):
+    """Learned features that stand in for those of a missing frame, one set per position in the
+    sequence, as the heads treat each position differently.
+
+    The features start as zeros and get gradients only from the examples in which the frame at
+    their position is missing.
+
+    Args:
+        sequence_length: Number of frames in a sequence.
+        pooled_dim: Dimension of the pooled features of a frame.
+        feature_map_dim: Number of channels of the feature map of a frame. None if the feature
+            maps of missing frames are not used.
+    """
+
+    def __init__(self, sequence_length: int, pooled_dim: int, feature_map_dim: int | None):
+        super().__init__()
+        self.pooled = nn.Parameter(torch.zeros(sequence_length, pooled_dim))
+        self.feature_map = (None if feature_map_dim is None else
+                            nn.Parameter(torch.zeros(sequence_length, feature_map_dim)))
+
+    def fill_pooled(self, present_pooled: torch.Tensor, present_indices: torch.Tensor,
+                    batch_size: int) -> torch.Tensor:
+        """Returns the `(B*S, D)` pooled features of all frames of a batch.
+
+        Args:
+            present_pooled: `(P, D)` pooled features of the present frames.
+            present_indices: `(P,)` indices of the present frames among the `B*S` frames, which
+                are in the order of the examples and, within an example, of the sequence.
+            batch_size: B.
+        """
+        return _fill_missing(self.pooled, present_pooled, present_indices, batch_size)
+
+    def fill_feature_maps(self, present_feature_maps: torch.Tensor,
+                          present_indices: torch.Tensor, batch_size: int) -> torch.Tensor:
+        """Returns the `(B*S, C, h, w)` feature maps of all frames of a batch (see `fill_pooled`).
+
+        The feature map of a missing frame has its learned `(C,)` features at every spatial
+        location, so that attention over it, whose weights sum to 1, returns these features for
+        any map size.
+        """
+        missing_feature_maps = self.feature_map[:, :, None, None].expand(
+            -1, -1, *present_feature_maps.shape[2:])
+        return _fill_missing(missing_feature_maps, present_feature_maps, present_indices,
+                             batch_size)
+
+
+def _fill_missing(missing_features: torch.Tensor, present_features: torch.Tensor,
+                  present_indices: torch.Tensor, batch_size: int) -> torch.Tensor:
+    """Returns `(B*S, ...)` features: `present_features` at `present_indices`, and elsewhere the
+    `(S, ...)` `missing_features` of the position in the sequence."""
+    # The dtype of the encoder's outputs, which differs from the parameters' under autocast.
+    missing_features = missing_features.to(present_features.dtype)
+    all_features = missing_features.repeat(batch_size, *[1] * (missing_features.ndim - 1))
+    return all_features.index_copy(0, present_indices, present_features)
+
+
 class ImageSequenceClassifier(E.Module):
     """Multi-attribute classifier for image sequences using a FrameEncoder backbone.
 
@@ -68,6 +126,11 @@ class ImageSequenceClassifier(E.Module):
         class_counts: Tuple containing the number of classes for each attribute.
         sequence_length: Number of frames in each input sequence.
         attention: If True, applies per-attribute spatial attention on encoder feature maps.
+        allow_missing_frames: Whether frames of the input may be missing, as with a context
+            window that has optional offsets (see `irap_data.missing_frames`). A missing frame
+            is not encoded, and learned features of its position stand in for its pooled
+            features and feature map (see `MissingFrameEmbedding`). Each example needs a
+            present frame.
         encoder_f: Factory producing a `FrameEncoder`.
     """
 
@@ -77,11 +140,13 @@ class ImageSequenceClassifier(E.Module):
         sequence_length: int,
         *,
         attention: bool = False,
+        allow_missing_frames: bool = False,
         encoder_f: Callable[..., nn.Module],
     ):
         super().__init__()
         self.sequence_length = sequence_length
         self.attention = attention
+        self.allow_missing_frames = allow_missing_frames
         self.frame_encoder = encoder_f()
         if not isinstance(self.frame_encoder, FrameEncoder):
             raise TypeError(
@@ -89,6 +154,7 @@ class ImageSequenceClassifier(E.Module):
         self.class_counts = class_counts
         self.heads: nn.ModuleList | None = None
         self.attn_blocks: nn.ModuleList | None = None
+        self.missing_frame_embedding: MissingFrameEmbedding | None = None
 
     def _frames_from_input(self, x) -> torch.Tensor:
         """Extracts the `(B, S, C, H, W)` frame tensor from a tensor, array, or 'rgb' dict."""
@@ -108,8 +174,40 @@ class ImageSequenceClassifier(E.Module):
             raise ValueError(f"Expected sequence length {self.sequence_length}, got {rgb.shape[1]}")
         return rgb
 
+    def _encode_present_frames(
+            self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Encodes the present frames of `(B, S, C, H, W)` frames.
+
+        Returns:
+            The `(P, C', h, w)` feature maps and `(P, D)` pooled features of the P present
+            frames, and their `(P,)` indices among the `B*S` frames, which are folded into the
+            batch dimension. The indices are None if all frames are present.
+
+        Raises:
+            ValueError: If a frame is missing without `allow_missing_frames`, an example has no
+                present frame, or a frame has NaN values but is not a missing frame (see
+                `irap_data.compute_frame_presence`).
+        """
+        # All frames are encoded in one call, folded into the batch dimension, rather than one
+        # call per frame: a transformer backbone then sees B*S images per forward pass instead
+        # of B, which makes a useful batch size reachable for the larger encoders.
+        frames = rgb.flatten(0, 1)
+        # On the CPU, so that the checks and the indices below make the host wait for the device
+        # only once, in `compute_frame_presence`.
+        is_present = compute_frame_presence(rgb)
+        if is_present.all():
+            return *self.frame_encoder(frames), None
+        if not self.allow_missing_frames:
+            raise ValueError("The input has missing frames, whose values are all NaN, but the"
+                             " model has allow_missing_frames=False.")
+        if not is_present.any(1).all():
+            raise ValueError("An example has no present frame.")
+        present_indices = is_present.flatten().nonzero().squeeze(1).to(frames.device)
+        return *self.frame_encoder(frames.index_select(0, present_indices)), present_indices
+
     def build(self, x):
-        """Sizes the heads from the encoder's output widths on the first input.
+        """Sizes the heads, and the features of missing frames if the model allows them, from
+        the encoder's output widths on the first input.
 
         The widths of every supported encoder are independent of the input resolution,
         so the shapes of this input carry over to all later ones.
@@ -121,7 +219,7 @@ class ImageSequenceClassifier(E.Module):
         self.frame_encoder.eval()
         try:
             with torch.no_grad():
-                feature_map, pooled = self.frame_encoder(rgb.flatten(0, 1))
+                feature_map, pooled, _ = self._encode_present_frames(rgb)
         finally:
             self.frame_encoder.train(was_training)
         pooled_dim = pooled.shape[1]
@@ -130,6 +228,10 @@ class ImageSequenceClassifier(E.Module):
         self.heads = build_classification_heads(head_input_dim, self.class_counts)
         if self.attention:
             self.attn_blocks = build_attention_blocks(per_frame_attn_dim, self.class_counts)
+        if self.allow_missing_frames:
+            self.missing_frame_embedding = MissingFrameEmbedding(
+                self.sequence_length, pooled_dim,
+                feature_map_dim=per_frame_attn_dim if self.attention else None)
 
     def forward(self, x, return_features: bool = False):
         """Forward pass across the sequence.
@@ -146,11 +248,12 @@ class ImageSequenceClassifier(E.Module):
         rgb = self._frames_from_input(x)
         B, S = rgb.shape[:2]
 
-        # The whole sequence is encoded in one call, with frames folded into the batch
-        # dimension, rather than one call per frame. Same arithmetic, but a transformer
-        # backbone then sees B*S images per forward instead of B, which is what makes a
-        # useful batch size reachable for the larger encoders.
-        feature_maps, pooled = self.frame_encoder(rgb.flatten(0, 1))
+        feature_maps, pooled, present_indices = self._encode_present_frames(rgb)
+        if present_indices is not None:
+            pooled = self.missing_frame_embedding.fill_pooled(pooled, present_indices, B)
+            if self.attention:
+                feature_maps = self.missing_frame_embedding.fill_feature_maps(
+                    feature_maps, present_indices, B)
         seq_feat = pooled.reshape(B, -1)  # [frame 0 | frame 1 | ...] per example
 
         if self.attention:
@@ -168,15 +271,36 @@ class ImageSequenceClassifier(E.Module):
         return tuple(outs)
 
     def head_modules(self) -> list[nn.Module]:
-        """Returns the classification head and attention modules."""
+        """Returns the modules after the frame encoder: the classification heads, the attention
+        blocks and the features of missing frames."""
         if not self.is_built():
             raise RuntimeError(
                 f"{type(self).__name__} has no heads yet: they are built on the first call."
                 f" Call the model on a batch before using its heads.")
-        return [m for m in (self.heads, self.attn_blocks) if m is not None]
+        return [m for m in (self.heads, self.attn_blocks, self.missing_frame_embedding)
+                if m is not None]
 
     def head_parameters(self) -> list[nn.Parameter]:
         return [p for m in self.head_modules() for p in m.parameters()]
+
+    def head_param_groups(self, *, lr: float, weight_decay: float) -> list[dict]:
+        """Returns the optimizer parameter groups of `head_parameters`.
+
+        The features of missing frames take no weight decay, as is usual for embeddings: it
+        would pull them towards zero, the features of a frame without activations.
+
+        Args:
+            lr: The learning rate of all groups.
+            weight_decay: The weight decay of the classification heads and attention blocks.
+        """
+        modules = self.head_modules()
+        groups = [dict(params=[p for m in modules if m is not self.missing_frame_embedding
+                               for p in m.parameters()],
+                       lr=lr, weight_decay=weight_decay)]
+        if self.missing_frame_embedding is not None:
+            groups.append(dict(params=list(self.missing_frame_embedding.parameters()), lr=lr,
+                               weight_decay=0.))
+        return groups
 
     def set_encoder_trainable(self, mode: TrainabilityMode) -> None:
         """Sets trainability mode for the frame encoder backbone while keeping heads trainable.
