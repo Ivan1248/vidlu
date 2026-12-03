@@ -27,6 +27,7 @@ from .configurations import (
     KACAN_PAPER_SEQ_ENH,
     LSTMOptions,
     SeqEnhConfiguration,
+    with_missing_positions,
 )
 from .pipeline import (extract_seq_enh_outputs, summarize_multi_attribute, train_seq_enh,
                        write_seq_enh_predictions)

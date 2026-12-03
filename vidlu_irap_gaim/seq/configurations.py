@@ -42,6 +42,8 @@ class SeqEnhConfiguration:
         attribute_to_lstm_options: Attribute name -> its model.
         context_offsets: Offsets of the window around the classified segment, in segments
             along the road.
+        allow_missing_positions: Whether the windows may have missing positions, so that every
+            segment with outputs of the base model is an example (see `make_seq_enh_data`).
     """
 
     name: str
@@ -50,6 +52,7 @@ class SeqEnhConfiguration:
     attributes: tuple[str, ...] | None = None
     attribute_to_lstm_options: T.Mapping[str, LSTMOptions] = dc.field(default_factory=dict)
     context_offsets: tuple[int, ...] = DEFAULT_CONTEXT_OFFSETS
+    allow_missing_positions: bool = False
 
     def __post_init__(self):
         if self.attributes is not None:
@@ -65,6 +68,20 @@ class SeqEnhConfiguration:
     def get_lstm_options(self, attribute: str) -> LSTMOptions:
         """Returns the model of the attribute with the name `attribute`."""
         return self.attribute_to_lstm_options.get(attribute, self.lstm_options)
+
+
+def with_missing_positions(configuration: SeqEnhConfiguration) -> SeqEnhConfiguration:
+    """Returns `configuration` with missing positions allowed and `_missing_positions` appended to
+    its name.
+
+    Raises:
+        ValueError: If `configuration` already allows missing positions.
+    """
+    if configuration.allow_missing_positions:
+        raise ValueError(f"The configuration {configuration.name!r} already allows missing"
+                         f" positions.")
+    return dc.replace(configuration, name=f"{configuration.name}_missing_positions",
+                      allow_missing_positions=True)
 
 
 # The configuration in the code of Kačan et al. ####################################################
@@ -132,8 +149,7 @@ _KACAN_CODE_ATTRIBUTE_TO_LSTM_OPTIONS = {
         hidden_dim=hidden_dim, num_layers=num_layers)
     for attribute, (hidden_dim, num_layers) in _KACAN_CODE_ATTRIBUTE_TO_LSTM_SIZE.items()}
 
-# The configuration of the code, on its 41 attributes. Its name and content define the paths of
-# the summaries written with it, so they must not change.
+# The configuration of the code, on its 41 attributes.
 KACAN_CODE_41_SEQ_ENH = SeqEnhConfiguration(
     name="kacan_code",
     lstm_trainer="irap_gaim.seq_enh_lstm_kacan_code_trainer",

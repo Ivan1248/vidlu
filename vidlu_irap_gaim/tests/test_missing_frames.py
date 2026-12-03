@@ -8,8 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from irap_data import (ContextWindow, compute_frame_presence, make_missing_frame_like,
-                       make_sequence_color_jitter)
+from irap_data import ContextWindow, compute_frame_presence, make_sequence_color_jitter
 from test_semisup import make_tiny_irap_data
 from vidlu_irap_gaim.models.classification import (ImageSequenceClassifier,
                                                    MissingFrameEmbedding)
@@ -45,7 +44,7 @@ def _make_frames(*missing_positions: tuple[int, int]) -> torch.Tensor:
     """(2, 3, 3, 8, 8) random frames with missing frames at the (example, frame) positions."""
     frames = torch.rand(2, 3, 3, 8, 8)
     for example, frame in missing_positions:
-        frames[example, frame] = make_missing_frame_like(frames[example, frame])
+        frames[example, frame] = torch.nan
     return frames
 
 
@@ -168,7 +167,7 @@ def test_the_output_for_an_example_does_not_depend_on_what_other_examples_lack()
     model = _make_model(attention=True).eval()
     frames = _make_frames()
     other_frames = frames.clone()
-    other_frames[1, 1:] = make_missing_frame_like(other_frames[1, 1:])
+    other_frames[1, 1:] = torch.nan
     for output, other_output in zip(model(frames), model(other_frames)):
         assert torch.allclose(output[0], other_output[0])
         assert not torch.allclose(output[1], other_output[1])

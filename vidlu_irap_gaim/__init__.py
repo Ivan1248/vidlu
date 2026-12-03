@@ -74,6 +74,7 @@ from .seq import (
     extract_seq_enh_outputs,
     make_seq_enh_data,
     train_seq_enh,
+    with_missing_positions,
     write_seq_enh_predictions,
 )
 from .training import (

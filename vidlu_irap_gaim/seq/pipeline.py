@@ -15,6 +15,7 @@ vidlu experiment, reproducible with the printed `run.py train` command.
 
 import dataclasses as dc
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -23,7 +24,8 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from irap_data import IGNORE_LABEL_INDEX, ContextWindow, load_attribute_metadata
+from irap_data import (IGNORE_LABEL_INDEX, ContextWindow, is_unlabeled_split,
+                       load_attribute_metadata)
 
 import vidlu.modules.utils as vmu
 from vidlu.metrics import mean_over_defined_attributes
@@ -33,7 +35,9 @@ from vidlu.utils.path import create_file_atomic
 from ..metrics import (IRAP_MAIN_METRIC, compute_irap_attribute_metrics,
                        get_irap_attribute_metric_names)
 from .configurations import LSTMOptions, SeqEnhConfiguration
-from .dataset import PackedSegmentArray, make_seq_enh_prediction_data, resolve_attribute_index
+from .dataset import (PackedSegmentArray, check_split_groups_have_outputs, load_splits,
+                      make_seq_enh_prediction_data, make_smoothing_window,
+                      resolve_attribute_index)
 from .feats import (SegmentOutputDirs, extract_features, get_segment_output_dirs,
                     iter_prepared_model_inputs, pack_features, read_attribute_slices)
 
@@ -133,19 +137,45 @@ def make_output_datasets(exp, output_data: str | None, dirs) -> dict:
     Raises:
         ValueError: If `output_data` does not cover the data of the base experiment (see
             `check_output_datasets_cover_base_datasets`).
+        RuntimeError: If the datasets lack a split that the windows of their splits read (see
+            `check_output_datasets_cover_split_groups`).
     """
     if output_data is None:
-        return dict(exp.data)
-    from vidlu import factories
-    from vidlu.experiments import make_factory_namespace
+        datasets = dict(exp.data)
+    else:
+        from vidlu import factories
+        from vidlu.experiments import make_factory_namespace
 
-    training_args = exp.training_args
-    datasets = dict(factories.get_prepared_data_for_trainer(
-        output_data, dirs.datasets, dirs.cache,
-        namespace=make_factory_namespace(training_args, dirs),
-        factory_version=training_args.factory_version))
-    check_output_datasets_cover_base_datasets(datasets, exp.data)
+        training_args = exp.training_args
+        datasets = dict(factories.get_prepared_data_for_trainer(
+            output_data, dirs.datasets, dirs.cache,
+            namespace=make_factory_namespace(training_args, dirs),
+            factory_version=training_args.factory_version))
+        check_output_datasets_cover_base_datasets(datasets, exp.data)
+    check_output_datasets_cover_split_groups(datasets)
     return datasets
+
+
+def check_output_datasets_cover_split_groups(output_datasets: T.Mapping) -> None:
+    """Checks, before outputs are extracted for `output_datasets`, that they have segments of
+    every split that the windows of their labeled splits read (see
+    `check_split_groups_have_outputs`), e.g. 'unlabeled_val' for 'val' on iRAP-Vietnam.
+
+    The labeled splits are the datasets named like a labeled split of `splits.json` in the
+    metadata directory of the datasets.
+
+    Raises:
+        RuntimeError: If a split of the split group of such a dataset has segments, but none of
+            them is in `output_datasets`.
+    """
+    metadata_dir = next(iter(output_datasets.values())).info["metadata_dir"]
+    split_to_segment_ids = load_splits(metadata_dir)
+    output_segment_ids = {sid for dataset in output_datasets.values()
+                          for sid in dataset.info["segment_ids"]}
+    labeled_splits = [name for name in output_datasets
+                      if name in split_to_segment_ids and not is_unlabeled_split(name)]
+    check_split_groups_have_outputs(split_to_segment_ids, labeled_splits,
+                                    output_segment_ids.__contains__)
 
 
 def check_output_datasets_cover_base_datasets(output_datasets: T.Mapping,
@@ -237,11 +267,12 @@ def make_lstm_model_str(lstm_options: LSTMOptions) -> str:
     experiment path records it."""
     encoders_str = ",".join(f"{name}={INPUT_TYPE_TO_ENCODER_STR[name]}"
                             for name in lstm_options.input_types)
-    # `middle_index` comes from the dataset rather than defaulting to the sequence
-    # midpoint, so the local-context output is read at the classified segment whatever
-    # window `context_offsets` describes.
+    # The window of the model comes from the dataset: `classified_index` rather than the
+    # sequence midpoint, so the local-context output is read at the classified segment whatever
+    # window `context_offsets` describes, and whether its positions may be missing.
     return (f"irap_gaim.GeneralLSTMModel,n_classes=data.train.info.class_count,"
-            f"middle_index=data.train.info.classified_index,"
+            f"classified_index=data.train.info.classified_index,"
+            f"allow_missing_positions=data.train.info.allow_missing_positions,"
             f"hidden_dim={lstm_options.hidden_dim},n_layers={lstm_options.num_layers},"
             f"input_encoders=dict({encoders_str})")
 
@@ -253,8 +284,9 @@ LSTM_METRICS = "irap_gaim.get_irap_attribute_metrics(data.train.info.class_count
 
 
 def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_offsets,
-                              lstm_options: LSTMOptions, trainer_str: str, main_metrics_str: str,
-                              resume, tracker, device, seed: int | None):
+                              allow_missing_positions: bool, lstm_options: LSTMOptions,
+                              trainer_str: str, main_metrics_str: str, resume, tracker, device,
+                              seed: int | None):
     """Constructs experiment factory arguments for a single-attribute LSTM training run, with
     the metrics `LSTM_METRICS`.
 
@@ -263,6 +295,7 @@ def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_of
         attribute: Attribute index or name.
         metadata_dir: Path to metadata directory.
         context_offsets: Offsets of the smoothing window around the classified segment.
+        allow_missing_positions: Whether the windows may have missing positions.
         lstm_options: The inputs and the size of the model.
         trainer_str: Trainer factory string.
         main_metrics_str: Primary metric string.
@@ -280,7 +313,8 @@ def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_of
     input_types_str = str(tuple(lstm_options.input_types)).replace(" ", "")
     data_str = (f"irap_gaim.make_seq_enh_data(output_dir='{Path(output_dir).as_posix()}',"
                 f"attribute={attribute!r},metadata_dir='{Path(metadata_dir).as_posix()}',"
-                f"context_offsets={offsets_str},input_types={input_types_str})")
+                f"context_offsets={offsets_str},input_types={input_types_str},"
+                f"allow_missing_positions={allow_missing_positions})")
     return TrainingExperimentFactoryArgs(
         data=data_str, input_adapter="id", model=make_lstm_model_str(lstm_options),
         trainer=trainer_str, metrics=LSTM_METRICS, main_metrics=main_metrics_str, params=None,
@@ -308,6 +342,7 @@ def make_configured_lstm_experiment_args(
     return make_lstm_experiment_args(
         output_dir=output_dir, attribute=attribute, metadata_dir=metadata_dir,
         context_offsets=configuration.context_offsets,
+        allow_missing_positions=configuration.allow_missing_positions,
         lstm_options=configuration.get_lstm_options(attribute_name),
         trainer_str=configuration.lstm_trainer, main_metrics_str=main_metrics_str,
         resume=resume, tracker=tracker, device=device, seed=seed)
@@ -472,7 +507,7 @@ def get_configured_attribute_indices(configuration: SeqEnhConfiguration,
     Returns:
         `evaluated_attributes` if the configuration names no attributes. Otherwise the named
         attributes that are among them, in the order of the configuration. An attribute that
-        the base model is not evaluated on has no labels in this release.
+        the base model is not evaluated on has no labels in this dataset.
 
     Raises:
         ValueError: If the configuration names an attribute that the metadata does not have.
@@ -686,6 +721,13 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
                                         output_cache_root=output_cache_root, dirs=dirs)
     output_dirs = get_segment_output_dirs(cache_dir)
 
+    @functools.cache
+    def compute_base_split_metrics(split: str) -> dict[int, dict[str, float]]:
+        """The base model on the labeled segments of its split `split`, for each trained
+        attribute."""
+        return compute_base_metrics_on_segments(output_dirs, attributes,
+                                                exp.data[split].info["segment_ids"])
+
     attribute_to_result = {}
     attribute_to_base_metrics = {}
     for attribute in attributes:
@@ -707,6 +749,14 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
                 raise RuntimeError(
                     f"The base model was scored on {num_base_segments} segments of the split"
                     f" {split!r} for {attribute_name!r}, but its LSTM on {metrics['n']}.")
+            if split in exp.data:
+                # Fewer with a smoothing window without missing positions, or with a base model
+                # whose context frames are required.
+                num_labeled_segments_of_base_split = (
+                    compute_base_split_metrics(split)[attribute]["n"])
+                print(f"The LSTM of {attribute_name!r} is evaluated on {metrics['n']} of the"
+                      f" {num_labeled_segments_of_base_split} labeled segments of the base split"
+                      f" {split!r}.")
 
     seq_enh_averages, not_trained = summarize_multi_attribute(
         {a: r.split_to_metrics for a, r in attribute_to_result.items()}, configured)
@@ -788,38 +838,39 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
 
 # Prediction files #################################################################################
 
-def get_seq_enh_context_window(base_context_window: ContextWindow,
-                               smoothing_window_offsets: T.Sequence[int]) -> ContextWindow:
+def make_seq_enh_context_window(base_context_window: ContextWindow,
+                                smoothing_window: ContextWindow) -> ContextWindow:
     """Returns the context window of sequential enhancement on a base model.
 
     Sequential enhancement reads the base model's outputs for the segments of its smoothing
     window, and the base model reads frames around each of them. So the offsets are the
-    smoothing offsets and their sums with the base offsets, the in-split range is the span of
-    the smoothing window, and the required range spans it and the base required range around
-    each smoothing offset. E.g. the base frames
-    (0, -1, -4), all required, and the smoothing window -10..10 give the offsets 10..-14, all
-    required, of which -10..10 are in-split.
+    smoothing offsets and their sums with the base offsets, the required range spans the
+    smoothing required range and the base required range around each of its positions, and the
+    in-split range is that of the smoothing window.
+
+    E.g. the base frames (0, -1, -4), all required, and the complete smoothing window -10..10
+    give the offsets 10..-14, all required, of which -10..10 are in-split. With missing
+    positions, only the classified segment of the smoothing window is required, so only the base
+    required range around it is, and nothing is in-split (see `make_smoothing_window`).
 
     Args:
         base_context_window: The context window of the base model.
-        smoothing_window_offsets: The offsets of the smoothing window around the classified
-            segment (`SeqEnhConfiguration.context_offsets`).
+        smoothing_window: The window of the sequential enhancement model around the classified
+            segment (`make_smoothing_window`).
 
     Returns:
         The window, with its offsets in descending order.
     """
-    first_smoothing_offset, last_smoothing_offset = (min(smoothing_window_offsets),
-                                                     max(smoothing_window_offsets))
-    offsets = set(smoothing_window_offsets) | {
-        smoothing_offset + base_offset for smoothing_offset in smoothing_window_offsets
-        for base_offset in base_context_window.offsets}
-    in_split_range = range(first_smoothing_offset, last_smoothing_offset + 1)
-    base_required_range = base_context_window.required_range
-    required_range = in_split_range if not base_required_range else range(
-        min(first_smoothing_offset, first_smoothing_offset + base_required_range.start),
-        max(last_smoothing_offset, last_smoothing_offset + base_required_range[-1]) + 1)
-    return ContextWindow(tuple(sorted(offsets, reverse=True)), required_range=required_range,
-                         in_split_range=in_split_range)
+    offsets = tuple(sorted(set(smoothing_window.offsets) | {
+        smoothing_offset + base_offset for smoothing_offset in smoothing_window.offsets
+        for base_offset in base_context_window.offsets}, reverse=True))
+    required_positions = set(smoothing_window.required_range) | {
+        smoothing_position + base_position
+        for smoothing_position in smoothing_window.required_range
+        for base_position in base_context_window.required_range}
+    return ContextWindow(
+        offsets, required_range=range(min(required_positions), max(required_positions) + 1),
+        in_split_range=smoothing_window.in_split_range)
 
 
 def predict_seq_enh_logits(trainer, dataset, *, batch_size: int) -> np.ndarray:
@@ -848,7 +899,7 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
     `prediction_output_data`, which can keep the segments that lack a label of some attribute,
     unlike the training data of iRAP-BH.
 
-    The header has the context window of `get_seq_enh_context_window`.
+    The header has the context window of `make_seq_enh_context_window`.
 
     Args:
         exp: The restored base experiment (`run.py test ... -r best`).
@@ -913,7 +964,8 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         split_to_dataset = make_seq_enh_prediction_data(
             output_dir=prediction_cache_dir, attribute=attribute, splits=splits,
             context_offsets=configuration.context_offsets, metadata_dir=metadata_dir,
-            input_types=configuration.get_lstm_options(attribute_name).input_types)
+            input_types=configuration.get_lstm_options(attribute_name).input_types,
+            allow_missing_positions=configuration.allow_missing_positions)
         for split, dataset in split_to_dataset.items():
             segment_ids = tuple(dataset.info["segment_ids"])
             if split_to_segment_ids.setdefault(split, segment_ids) != segment_ids:
@@ -942,8 +994,11 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         dataset_info = exp.data[split].info
         spec = make_prediction_file_spec(
             dataset_info, model_info,
-            context_window=get_seq_enh_context_window(dataset_info["context_window"],
-                                                      configuration.context_offsets))
+            context_window=make_seq_enh_context_window(
+                dataset_info["context_window"],
+                make_smoothing_window(
+                    configuration.context_offsets,
+                    allow_missing_positions=configuration.allow_missing_positions)))
         split_to_path[split] = write_predictions(
             output_dir, spec, split_to_segment_ids[split], split_to_outputs[split], "logits",
             attributes=[ordered_attrs[a] for a in configured])

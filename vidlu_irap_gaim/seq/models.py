@@ -1,6 +1,8 @@
 import torch
 from torch import nn
 
+from .missing_positions import compute_position_presence
+
 
 class InputEncoder(nn.Module):
     """
@@ -54,7 +56,7 @@ class GeneralLSTMModel(nn.Module):
 
     Encodes multi-modal sequence inputs via modular input encoders, processes them through
     a multi-layer LSTM, and aggregates central-frame and sequence hidden representations
-    to classify the segment at `middle_index`.
+    to classify the segment at `classified_index`.
 
     Args:
         n_classes: Number of classes of the attribute.
@@ -62,10 +64,18 @@ class GeneralLSTMModel(nn.Module):
         hidden_dim: LSTM hidden state dimension per direction.
         n_layers: Number of recurrent layers.
         bidirectional: If True, uses a bidirectional LSTM.
-        middle_index: Position of the classified segment in the input sequence, where the
-            local-context output is read. `SeqEnhDataset` publishes it as
+        classified_index: Position of the classified segment in the input sequence, where the
+            local-context output is read, as `SeqEnhDataset` publishes it in
             `info.classified_index`. Defaults to the sequence midpoint, which is that position
             only for a window symmetric about the classified segment.
+        allow_missing_positions: Whether positions of the input other than `classified_index` may
+            be missing (see `missing_positions`), as `SeqEnhDataset` publishes it in
+            `info.allow_missing_positions`. The encoded inputs of a missing position are zeros,
+            and every position gets an extra input that is 1 if it is missing and 0 otherwise.
+            Its weights act as a learned bias of the gates at missing positions, which a
+            substituted learned input vector could only produce within the span of the input
+            weights, of the input width, which is small for logits or classes. A complete input
+            gives the same output as without this option, given the same other weights.
     """
 
     def __init__(
@@ -75,7 +85,8 @@ class GeneralLSTMModel(nn.Module):
         hidden_dim: int = 64,
         n_layers: int = 2,
         bidirectional: bool = True,
-        middle_index: int | None = None,
+        classified_index: int | None = None,
+        allow_missing_positions: bool = False,
     ):
         super().__init__()
         self.n_classes = n_classes
@@ -88,10 +99,12 @@ class GeneralLSTMModel(nn.Module):
         self.n_layers = n_layers
         self.bidirectional = bidirectional
         self.n_directions = 2 if bidirectional else 1
-        self.middle_index = middle_index
+        self.classified_index = classified_index
+        self.allow_missing_positions = allow_missing_positions
 
         self.lstm = nn.LSTM(
-            input_size=self.total_input_dim,
+            # The missing-position input is the last one.
+            input_size=self.total_input_dim + int(allow_missing_positions),
             hidden_size=hidden_dim,
             num_layers=n_layers,
             batch_first=True,
@@ -103,7 +116,8 @@ class GeneralLSTMModel(nn.Module):
         # - Global context: Flattened hidden states of all layers & directions from the LAST time step.
         #   PyTorch LSTM returns `hn` of shape (num_layers * num_directions, B, hidden_dim).
         #   We flatten this to (B, num_layers * num_directions * hidden_dim).
-        # - Local context: Output at the middle time step. Shape (B, num_directions * hidden_dim).
+        # - Local context: Output at the time step of the classified segment.
+        #   Shape (B, num_directions * hidden_dim).
         # Total = (num_layers * num_directions + num_directions) * hidden_dim
         #       = num_directions * (num_layers + 1) * hidden_dim
 
@@ -117,6 +131,11 @@ class GeneralLSTMModel(nn.Module):
                     tensors shaped (B, S, ...). With a single input encoder, its tensor
                     can be passed directly instead of a one-entry dictionary; that is
                     what `SeqEnhDataset` provides for a single data source.
+
+        Raises:
+            ValueError: If the input has missing positions without `allow_missing_positions`,
+                or at `classified_index`, or a position has NaN values but is not missing (see
+                `missing_positions.compute_position_presence`).
         """
         if isinstance(inputs, torch.Tensor):
             if len(self.input_encoders) != 1:
@@ -125,25 +144,38 @@ class GeneralLSTMModel(nn.Module):
                     f" encoders ({sorted(self.input_encoders)}); pass a dictionary.")
             inputs = {next(iter(self.input_encoders)): inputs}
 
+        if missing_keys := sorted(self.input_encoders.keys() - inputs.keys()):
+            raise ValueError(f"Missing inputs for the encoders {missing_keys}.")
+        # In the order of the encoder names, which fixes the order of the LSTM input features.
+        inputs = {key: inputs[key] for key in sorted(self.input_encoders)}
+
+        is_present = compute_position_presence(inputs)
+        S = is_present.shape[1]
+        classified_index = S // 2 if self.classified_index is None else self.classified_index
+        input_has_missing_positions = not is_present.all()
+        if input_has_missing_positions:
+            if not self.allow_missing_positions:
+                raise ValueError("The input has missing positions, whose values are all NaN, but"
+                                 " the model has allow_missing_positions=False.")
+            if not is_present[:, classified_index].all():
+                raise ValueError(f"The classified position, {classified_index}, is missing.")
+
         # 1. Encode and concatenate inputs
-        encoded_inputs = []
-        # Ensure consistent order based on keys
-        # Note: In Python 3.7+, dict order is insertion order, but sorting keys is safer if dynamic
-        sorted_keys = sorted(self.input_encoders.keys())
-
-        # Check that we have a tensor for every encoder
-        # (Or we could allow missing inputs if we want optionality, but strict for now)
-        for key in sorted_keys:
-            if key not in inputs:
-                raise ValueError(f"Missing input for encoder: {key}")
-            encoded = self.input_encoders[key](inputs[key])
-            encoded_inputs.append(encoded)
-
-        # Concatenate along feature dimension (dim 2)
+        if input_has_missing_positions:
+            # Before encoding, so that no NaN reaches the encoders or their gradients.
+            inputs = {key: torch.where(x.isnan(), 0., x) for key, x in inputs.items()}
         # Shape: (B, S, Total_Input_Dim)
-        concated_sequence = torch.cat(encoded_inputs, dim=2)
+        concated_sequence = torch.cat(
+            [self.input_encoders[key](x) for key, x in inputs.items()], dim=2)
+        if self.allow_missing_positions:
+            is_missing = ~is_present[:, :, None].to(concated_sequence.device)
+            # Zeros also for the encoders whose output for a zero input is not zero, e.g. the
+            # embedding of class 0.
+            concated_sequence = torch.cat(
+                [concated_sequence.masked_fill(is_missing, 0.),
+                 is_missing.to(concated_sequence.dtype)], dim=2)
 
-        B, S, _ = concated_sequence.shape
+        B = concated_sequence.shape[0]
 
         # 2. LSTM Forward
         # output: (B, S, D * H_out)
@@ -156,11 +188,10 @@ class GeneralLSTMModel(nn.Module):
         hn = hn.transpose(0, 1).contiguous().view(B, -1)
 
         # 4. Aggregate Local Context (the classified segment's own output)
-        mid_idx = S // 2 if self.middle_index is None else self.middle_index
-        middle_out = output[:, mid_idx, :]
+        classified_output = output[:, classified_index, :]
 
         # 5. Concatenate and Predict
-        final_features = torch.cat([hn, middle_out], dim=1)
+        final_features = torch.cat([hn, classified_output], dim=1)
         logits = self.fc(final_features)
 
         return logits

@@ -37,6 +37,7 @@ from vidlu_irap_gaim.seq.dataset import (
     SeqEnhDataset,
     make_seq_enh_data,
     make_seq_enh_prediction_data,
+    make_smoothing_window,
 )
 from vidlu_irap_gaim.seq import feats as seq_feats
 from vidlu_irap_gaim.seq.feats import (
@@ -63,7 +64,7 @@ from vidlu_irap_gaim.seq.pipeline import (
     make_lstm_model_str,
     make_output_cache_dir,
     get_seq_enh_configuration_id,
-    get_seq_enh_context_window,
+    make_seq_enh_context_window,
     select_epoch_on_test,
     summarize_multi_attribute,
     train_seq_enh,
@@ -239,7 +240,7 @@ def test_the_prediction_dataset_keeps_the_segments_without_a_label(tmp_path):
     dataset = make_seq_enh_prediction_data(
         output_dir=inputs.output_dir, attribute=2, splits=("val",),
         context_offsets=TEST_CONTEXT_OFFSETS, metadata_dir=inputs.metadata_dir,
-        input_types=("feats",))["val"]
+        input_types=("feats",), allow_missing_positions=False)["val"]
     # The same window rule as for training: the first 4 val segments lack a window in val.
     assert dataset.segment_ids == inputs.segment_ids[44:50]
     assert dataset.info["targets"] == [-1] * 6
@@ -251,21 +252,21 @@ def test_an_unlabeled_attribute_reports_why_its_subsets_are_empty(tmp_path):
         _make_seq_enh_data(inputs, attribute=2)
 
 
-def test_a_context_reaching_past_the_road_is_an_error_not_a_wraparound(tmp_path):
+def test_the_first_segments_of_a_road_have_no_window_rather_than_one_wrapping_around(tmp_path):
     """`seq[pos + off]` with a negative position is a valid Python index, so it would
     silently take a segment from the *end* of the road."""
     dataset = _make_seq_enh_data(_write_synthetic_seq_enh_inputs(tmp_path))["train"]
+    assert dataset.segment_ids[0] == "s004"
+    assert dataset.example_context_ids[0] == ("s000", "s003", "s004")
 
-    # Direct construction bypasses the factory's `min(indices) < 0` guard, which is the case
-    # the check in `get_example` exists for.
-    unguarded = SeqEnhDataset(
-        subset="train", data_sources=dataset.data_sources,
-        segment_id_list=[dataset.segment_ids[0]], seq_index=dataset.seq_index,
-        road_to_seq=dataset.road_to_seq, context_offsets=(-400, -1, 0),
-        targets=[dataset.targets[0]], class_count=2)
 
-    with pytest.raises(IndexError, match="outside the road sequence"):
-        unguarded.get_example(0)
+def test_a_window_without_its_segment_at_offset_0_is_rejected(tmp_path):
+    dataset = _make_seq_enh_data(_write_synthetic_seq_enh_inputs(tmp_path))["train"]
+    with pytest.raises(ValueError, match="does not have its segments at the offsets"):
+        SeqEnhDataset(subset="train", data_sources=dataset.data_sources,
+                      segment_id_list=["s004"], example_context_ids=[("s000", "s003", "s005")],
+                      context_offsets=TEST_CONTEXT_OFFSETS, targets=[0], class_count=2,
+                      allow_missing_positions=False)
 
 
 def test_the_targets_are_the_cached_labels_of_the_classified_segments(tmp_path):
@@ -318,9 +319,7 @@ def test_a_window_crossing_a_split_boundary_is_dropped(tmp_path):
     datasets = _make_seq_enh_data(inputs)
 
     val_ids = set(inputs.segment_ids[40:50])
-    for sid in datasets["val"].segment_ids:
-        road_id, pos = datasets["val"].seq_index[sid]
-        window = [inputs.segment_ids[pos + off] for off in TEST_CONTEXT_OFFSETS]
+    for window in datasets["val"].example_context_ids:
         assert set(window) <= val_ids
     # The first four segments of the split cannot have a full window inside it.
     assert set(datasets["val"].segment_ids) == set(inputs.segment_ids[44:50])
@@ -333,7 +332,7 @@ def test_a_segment_in_several_road_sequences_gets_its_window_from_the_longest(tm
     (inputs.metadata_dir / "road_id_to_segment_id_sequence.json").write_text(
         json.dumps(dict(road0=segment_ids, short=segment_ids[45:46])))
     dataset = _make_seq_enh_data(inputs)["val"]
-    assert dataset.seq_index[segment_ids[45]] == ("road0", 45)
+    assert dataset.example_context_ids[1] == tuple(segment_ids[i] for i in (41, 44, 45))
     assert dataset.segment_ids == segment_ids[44:50]
 
 
@@ -352,7 +351,9 @@ def test_the_label_input_is_the_predicted_class_not_the_annotation(tmp_path):
 
     assert logits.shape == (2, 2)  # (sequence length, attr_a's class count)
     assert labels.shape == (2, 1)
-    assert torch.equal(labels, logits.argmax(dim=-1, keepdim=True))
+    # A float, so that a missing position can be NaN.
+    assert labels.dtype == torch.float32
+    assert torch.equal(labels, logits.argmax(dim=-1, keepdim=True).float())
     # Always a valid embedding row, which is why no "unknown" row is needed.
     assert bool(((labels >= 0) & (labels < 2)).all())
 
@@ -417,20 +418,20 @@ def test_packing_reproduces_the_per_segment_features(tmp_path):
 
     assert source.feat_dim == 6
     for sid in ["s000", "s007", "s019"]:
-        assert source.has_features(sid)
+        assert source.has_outputs(sid)
         expected = np.load(feat_dir / f"{sid}.npy").reshape(-1).astype(np.float32)
         assert torch.equal(source.get_sequence([sid])[0], torch.from_numpy(expected))
-    assert not source.has_features("s999")
+    assert not source.has_outputs("s999")
 
 
 def test_packing_is_redone_when_a_segment_is_added(tmp_path):
     feat_dir = _write_synthetic_seq_enh_inputs(tmp_path).feat_dir
-    assert _feat_source(feat_dir).has_features("s019")
+    assert _feat_source(feat_dir).has_outputs("s019")
 
     np.save(feat_dir / "s099.npy", np.zeros(6, dtype=np.float16))
     _start_a_new_process()
     source = _feat_source(feat_dir)
-    assert source.has_features("s099")
+    assert source.has_outputs("s099")
     assert torch.equal(source.get_sequence(["s099"])[0], torch.zeros(6))
 
 
@@ -444,8 +445,8 @@ def test_packing_is_redone_when_a_segment_is_replaced_by_another(tmp_path):
     _start_a_new_process()
     source = _feat_source(feat_dir)
 
-    assert not source.has_features("s019")
-    assert source.has_features("s099")
+    assert not source.has_outputs("s019")
+    assert source.has_outputs("s099")
     assert torch.equal(source.get_sequence(["s099"])[0], torch.full((6,), 3.))
 
 
@@ -457,7 +458,7 @@ def test_a_truncated_pack_index_is_rebuilt(tmp_path):
     _start_a_new_process()
 
     assert pack_features(feat_dir) == (array_path, index_path)
-    assert _feat_source(feat_dir).has_features("s019")
+    assert _feat_source(feat_dir).has_outputs("s019")
 
 
 def test_packing_rejects_a_directory_mixing_dtypes(tmp_path):
@@ -521,16 +522,18 @@ def test_make_lstm_experiment_args():
     args = make_lstm_experiment_args(
         output_dir=Path("C:/cache/seq_enh_outputs/abc"), attribute=2,
         metadata_dir=Path("C:/data/IRAP_Vietnam"), context_offsets=(-4, -1, 0),
+        allow_missing_positions=False,
         lstm_options=LSTMOptions(input_types=("feats",), hidden_dim=16, num_layers=3),
         trainer_str="irap_gaim.seq_enh_lstm_trainer", main_metrics_str="mF1",
         resume="?", tracker=None, device="cuda:0", seed=1)
     assert args.data == ("irap_gaim.make_seq_enh_data(output_dir='C:/cache/seq_enh_outputs/abc',"
                          "attribute=2,metadata_dir='C:/data/IRAP_Vietnam',"
-                         "context_offsets=(-4,-1,0),input_types=('feats',))")
+                         "context_offsets=(-4,-1,0),input_types=('feats',),"
+                         "allow_missing_positions=False)")
     assert "n_classes=data.train.info.class_count" in args.model
     assert "input_dim=data.train.info.feat_dim" in args.model
     # Read at the classified segment, which is not the sequence midpoint for every window.
-    assert "middle_index=data.train.info.classified_index" in args.model
+    assert "classified_index=data.train.info.classified_index" in args.model
     # The size is in the model string, and with it in the experiment path.
     assert "hidden_dim=16,n_layers=3" in args.model
     assert (args.input_adapter, args.trainer, args.metrics) == (
@@ -576,17 +579,6 @@ def test_the_default_code_configuration_adds_the_two_missing_attributes_to_the_c
             input_types=("feats", "logits", "labels"), hidden_dim=128, num_layers=4)
 
 
-@pytest.mark.parametrize("output_data, file_name", [
-    ("irap_gaim.make_bh_data(use_ncontext_filter=False)", "kacan_code_577a599f.json"),
-    (None, "kacan_code_d41239fd.json")])
-def test_the_41_attribute_code_configuration_keeps_the_summary_paths_of_earlier_runs(
-        output_data, file_name):
-    """Checks the file names of the summaries written on daisy before the 43-attribute default
-    (2026-11-24), for the iRAP-BIH and the FPZ runs."""
-    path = get_seq_enh_summary_path("base", "1_1_0.6", KACAN_CODE_41_SEQ_ENH, output_data)
-    assert path.name == file_name
-
-
 def test_the_paper_configuration_of_kacan_et_al_has_a_readout_of_1280():
     """Checks "A vector of size 1280": the last hidden states of 4 bidirectional layers of 128 and
     the middle output of the last layer."""
@@ -618,7 +610,7 @@ def test_the_configured_attributes_are_those_evaluated_for_the_base_model():
     options = LSTMOptions(input_types=("logits",), hidden_dim=4, num_layers=1)
     unrestricted = SeqEnhConfiguration(name="c", lstm_trainer="t", lstm_options=options)
     assert get_configured_attribute_indices(unrestricted, [0, 2, 3], ordered_attrs) == [0, 2, 3]
-    # `b` has no labels in this release, so the base model is not evaluated on it.
+    # `b` has no labels in this dataset, so the base model is not evaluated on it.
     named = dc.replace(unrestricted, attributes=("d", "b", "a"))
     assert get_configured_attribute_indices(named, [0, 2, 3], ordered_attrs) == [3, 0]
     with pytest.raises(ValueError, match="does not have"):
@@ -688,10 +680,10 @@ def test_summary_leaves_out_and_reports_attributes_without_results():
     assert averaged["val"]["num_attributes"] == 2
 
 
-def test_the_evaluated_attributes_are_the_canonical_subset_labeled_in_this_release():
+def test_the_evaluated_attributes_are_the_canonical_subset_labeled_in_this_dataset():
     """What `train_seq_enh(attributes=None)` now trains: exactly what the summary averages.
 
-    IRAP-Vietnam annotates 35 of the canonical 43 and adds 3 attributes of its own. The 3 are
+    iRAP-Vietnam annotates 35 of the canonical 43 and adds 3 attributes of its own. The 3 are
     outside `get_attrs_to_include`, so neither the base run's `amF1` nor this covers them.
     """
     from irap_data.attrs import (IRAP_BH_ATTRS_TO_INCLUDE, IRAP_VIETNAM_ATTRS_ALL,
@@ -745,7 +737,7 @@ def _write_synthetic_seq_enh_inputs(root: Path, *, num_segments=60, feat_dim=6,
     and the targets.
 
     `with_unlabeled_attribute` adds an attribute without a label in any segment, as
-    IRAP-Vietnam's flow attributes are. `attrs` names the two labeled attributes, with 2
+    iRAP-Vietnam's flow attributes are. `attrs` names the two labeled attributes, with 2
     and 3 classes.
     """
     rng = np.random.RandomState(0)
@@ -829,10 +821,12 @@ TEST_TRAINER_OVERRIDES = ",epoch_count=2,batch_size=4,eval_batch_size=4,eval_cou
 
 def _lstm_args_for(inputs, *, attribute=0, context_offsets=TEST_CONTEXT_OFFSETS,
                    input_types=("feats",), trainer="irap_gaim.seq_enh_lstm_trainer", seed=None,
-                   trainer_overrides=TEST_TRAINER_OVERRIDES, resume=None):
+                   trainer_overrides=TEST_TRAINER_OVERRIDES, resume=None,
+                   allow_missing_positions=False):
     return make_lstm_experiment_args(
         output_dir=inputs.output_dir, attribute=attribute,
         metadata_dir=inputs.metadata_dir, context_offsets=context_offsets,
+        allow_missing_positions=allow_missing_positions,
         lstm_options=LSTMOptions(input_types=input_types, hidden_dim=8, num_layers=2),
         trainer_str=trainer + trainer_overrides,
         main_metrics_str=IRAP_MAIN_METRIC, resume=resume,
@@ -1090,7 +1084,7 @@ def _make_stub_base_experiment(inputs, experiment_dir: Path, *,
                           target=torch.tensor(inputs.segment_id_to_labels[sid]), segment_id=sid)
                    for sid in segment_ids]
         return VidluDataset(name="stub", data=records, info=dict(
-            dataset_name="bh", split=split_of[segment_ids[0]],
+            dataset_name="iRAP-BH", split=split_of[segment_ids[0]],
             segment_ids=segment_ids, metadata_dir=str(inputs.metadata_dir),
             class_counts=class_counts, context_window=context_window,
             attr_to_num_labeled={a: len(segment_ids) for a in inputs.attrs},
@@ -1197,31 +1191,53 @@ def test_a_run_of_some_attributes_writes_no_summary_file(tmp_path):
                       attributes=["Number of lanes"], dirs=dirs)
 
 
+def _make_seq_enh_context_window(base_context_window, smoothing_window_offsets,
+                                 allow_missing_positions=False):
+    return make_seq_enh_context_window(
+        base_context_window,
+        make_smoothing_window(smoothing_window_offsets,
+                              allow_missing_positions=allow_missing_positions))
+
+
 def test_the_context_window_of_sequential_enhancement_reaches_the_base_frames():
-    window = get_seq_enh_context_window(ContextWindow.required((0, -1, -4)), range(-10, 11))
+    window = _make_seq_enh_context_window(ContextWindow.required((0, -1, -4)), range(-10, 11))
     assert window.offsets == window.required_offsets == tuple(range(10, -15, -1))
     assert window.in_split_offsets == tuple(range(10, -11, -1))
-    assert get_seq_enh_context_window(ContextWindow.required((0,)), (-4, -1, 0)) == (
+    assert _make_seq_enh_context_window(ContextWindow.required((0,)), (-4, -1, 0)) == (
         ContextWindow.required((0, -1, -4), in_split_offsets=(0, -1, -4)))
 
 
 def test_the_optional_frames_of_the_base_model_stay_optional_outside_the_window():
     # The frame before a window segment is optional, unless it is inside the window.
-    window = get_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-2, -1, 0))
+    window = _make_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-2, -1, 0))
     assert window.offsets == (0, -1, -2, -3)
     assert window.required_range == window.in_split_range == range(-2, 1)
     assert window.optional_offsets == (-3,)
     # The base model's required range holds around each window segment.
-    window = get_seq_enh_context_window(ContextWindow.required((0, -1)), (-2, -1, 0))
+    window = _make_seq_enh_context_window(ContextWindow.required((0, -1)), (-2, -1, 0))
     assert window.required_range == range(-3, 1)
     assert window.in_split_range == range(-2, 1)
 
 
 def test_a_smoothing_window_with_gaps_makes_its_whole_span_in_split():
-    window = get_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-4, -1, 0))
+    window = _make_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1)), (-4, -1, 0))
     assert window.offsets == (0, -1, -2, -4, -5)
     assert window.in_split_offsets == (0, -1, -2, -4)
     assert window.optional_offsets == (-5,)
+
+
+def test_with_missing_positions_only_the_base_frames_of_the_classified_segment_are_required():
+    window = _make_seq_enh_context_window(ContextWindow.required((0, -1, -4)), range(-10, 11),
+                                          allow_missing_positions=True)
+    assert window.offsets == tuple(range(10, -15, -1))
+    assert window.required_range == range(-4, 1)
+    assert window.in_split_range == range(0)
+    # An optional base model needs only the classified segment, so the prediction files are
+    # scored on the full set.
+    window = _make_seq_enh_context_window(ContextWindow.optional_except_zero((0, -1, -4)),
+                                          range(-10, 11), allow_missing_positions=True)
+    assert window.required_offsets == (0,)
+    assert window.in_split_offsets == ()
 
 
 def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
@@ -1253,7 +1269,7 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
     assert split_to_path["val"].parent == tmp_path / "base_experiment" / "seq_enh_0_1_0.500"
     predictions = ie.read_predictions(split_to_path["val"])
     header = predictions.header
-    assert (header.dataset, header.split) == ("bh", "val")
+    assert (header.dataset, header.split) == ("iRAP-BH", "val")
     # The base model reads only its own frame, so the frames read are those of the window.
     assert header.context_offsets == (0, -1, -4)
     assert header.in_split_offsets == (-4, -1, 0)
