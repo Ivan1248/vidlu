@@ -1,6 +1,6 @@
 # Code conventions
 
-**Date:** 2026-12-02
+**Date:** 2026-12-03
 
 Conventions for keeping the Vidlu codebase consistent. The patterns below already exist in the code; this document makes them explicit.
 
@@ -198,9 +198,10 @@ Where this section is silent, follow the [Google developer documentation style g
 
 ### 5.3 Commit messages
 
-Write the subject in the **imperative mood**, as [Git's guidelines for submitting patches](https://git-scm.com/docs/SubmittingPatches#imperative-mood) ask, completing *"if applied, this commit will..."*. It reads as an order to the codebase: `Make the loader reject empty files` or `Reject empty files in the loader`, not `Rejects empty files` or `The loader rejects empty files`.
+Write the subject in the **imperative mood**, as [Git's guidelines for submitting patches](https://git-scm.com/docs/SubmittingPatches#imperative-mood) ask, completing *"if applied, this commit will..."*. It reads as an order to the codebase.
 
-- Use the most specific verb that fits, e.g. `Add`, `Remove`, `Move`, `Rename`, `Split`, `Fix`, `Require`, `Reject`, `Make … do …`. `Update` fits content brought to a new state (`Update the attribute counts to 43`), not a vague label (`Update metrics.py`).
+- The verb says what the commit does to the code, not what the code does when it runs: `Make the loader reject empty files` or `Add a check for empty files to the loader`, not `Reject empty files in the loader` (the loader rejects them, not the commit), `Rejects empty files` or `The loader rejects empty files`.
+- Use the most specific verb that fits, e.g. `Add`, `Remove`, `Move`, `Rename`, `Split`, `Fix`, `Make … do …`. `Update` fits content brought to a new state (`Update the attribute counts to 43`), not a vague label (`Update metrics.py`).
 - One line, capitalised, no trailing period, and no type prefix (this repository does not use `feat:` / `fix:` tags). A commit that changes only one extension package may start with its name, e.g. `vidlu_irap_gaim: `.
 - A full descriptive clause rather than a terse label: `Replace eager attention fallback with explicit SDPA preference in VLM loader`, not `Attention fixes`.
 - Add a body separated by a blank line for non-trivial changes, explaining what changed and why. Each paragraph is written on one line without hard-wrapping. 
