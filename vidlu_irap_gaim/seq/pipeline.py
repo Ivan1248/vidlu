@@ -888,7 +888,9 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
                               prediction_output_data: str, output_data: str | None = None,
                               splits: T.Sequence[str] = ("val", "test"), output_cache_root=None,
                               feat_dtype: str = "float16", output_dir=None,
-                              batch_size: int = 512, dirs=None) -> dict[str, Path]:
+                              batch_size: int = 512,
+                              other_training_datasets: T.Collection[str] | None = None,
+                              dirs=None) -> dict[str, Path]:
     """Writes `irap_evaluation` prediction files of the trained sequential enhancement of a base
     checkpoint, one per split, with the attributes of the configuration.
 
@@ -912,6 +914,8 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         splits: The splits to write files for.
         output_dir: Defaults to `get_seq_enh_output_dir` of the base checkpoint.
         batch_size: Number of examples per LSTM forward pass.
+        other_training_datasets: Those of the base model (see
+            `prediction_files.make_model_info_from_experiment`). The LSTMs add none.
 
     Returns:
         Split -> the path of its prediction file.
@@ -923,8 +927,9 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
     from vidlu.experiments import TrainingExperiment
     from vidlu.training import get_training_data
 
-    from ..prediction_files import (make_model_info_from_experiment, make_prediction_file_spec,
-                                    make_seq_enh_model_info, write_predictions)
+    from ..prediction_files import (get_predicted_dataset, make_model_info_from_experiment,
+                                    make_prediction_file_spec, make_seq_enh_model_info,
+                                    write_predictions)
 
     if dirs is None:
         import dirs  # scripts/dirs.py, importable when running through scripts/run.py
@@ -977,7 +982,9 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
 
     configuration_id = get_seq_enh_configuration_id(configuration, output_data)
     model_info = make_seq_enh_model_info(
-        make_model_info_from_experiment(exp), configuration_id,
+        make_model_info_from_experiment(
+            exp, get_predicted_dataset(exp.data[split] for split in splits),
+            other_training_datasets=other_training_datasets), configuration_id,
         lstm_training_splits=lstm_training_splits,
         lstm_early_stopping_splits=lstm_early_stopping_splits,
         seq_enh_details=to_json_value(dict(

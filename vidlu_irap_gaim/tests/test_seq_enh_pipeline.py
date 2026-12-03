@@ -1258,9 +1258,10 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
     # The stub experiment has no training configuration to describe, and the prediction data
     # are its val and test datasets, as the outputs of a data factory string would be.
     base_model_info = ie.ModelInfo("base_best", training_splits=("train",),
-                                   early_stopping_splits=("val",), seed=0)
+                                   early_stopping_splits=("val",), seed=0,
+                                   other_training_datasets=("LVD-1689M",))
     monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
-                        lambda exp: base_model_info)
+                        lambda exp, predicted_dataset, other_training_datasets: base_model_info)
     monkeypatch.setattr(pipeline, "make_output_datasets",
                         lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
     split_to_path = write_seq_enh_predictions(exp, configuration,
@@ -1278,6 +1279,7 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
         f"base_best+{get_seq_enh_configuration_id(configuration, None)}")
     assert (header.model.training_splits, header.model.early_stopping_splits) == (
         ("train",), ("val",))
+    assert header.model.other_training_datasets == ("LVD-1689M",)
     assert header.model.details["seq_enh"]["configuration"]["name"] == "test"
     assert predictions.attributes == CANONICAL_TEST_ATTRS
     assert predictions.segment_ids == tuple(inputs.segment_ids[44:50])

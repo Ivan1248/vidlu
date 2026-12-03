@@ -814,8 +814,9 @@ def main():
     ).create()
     result = run_evaluation(
         dataset, predictor, args.output_dir,
+        # The training data of the VLM is not published.
         ie.ModelInfo(method_name=args.model_id, training_splits=args.training_splits,
-                     early_stopping_splits=()),
+                     early_stopping_splits=(), other_training_datasets=None),
         limit=args.limit,
         fail_fast=not args.no_fail_fast,
         print_prompt=args.print_prompt,
@@ -922,8 +923,10 @@ def run(
     Returns:
         The results by data entry key.
     """
+    # The training data of the VLM is not published.
     model_info = ie.ModelInfo(method_name=method_name or predictor_config.model_id,
-                              training_splits=(), early_stopping_splits=(), seed=seed)
+                              training_splits=(), early_stopping_splits=(), seed=seed,
+                              other_training_datasets=None)
     return run_evaluation_on_data_entries(
         experiment.data, split_prefix, predictor_config.create(),
         experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)

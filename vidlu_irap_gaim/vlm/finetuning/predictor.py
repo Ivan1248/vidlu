@@ -10,7 +10,7 @@ the LoRA adapter differing.
 """
 
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 import irap_evaluation as ie
 from PIL import Image
@@ -150,15 +150,18 @@ def run_zero_shot_eval(experiment, split_prefix: str = "test", *, model_id: str 
         load_in_4bit=trained.load_in_4bit if load_in_4bit is None else load_in_4bit,
         enable_thinking=trained.enable_thinking,
     )
+    # The training data of the base VLM is not published.
     model_info = ie.ModelInfo(method_name=method_name or classifier.model_id,
-                              training_splits=(), early_stopping_splits=(), seed=seed)
+                              training_splits=(), early_stopping_splits=(), seed=seed,
+                              other_training_datasets=None)
     return run_eval(classifier, experiment.data, split_prefix,
                     experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)
 
 
 def run_full_eval(experiment, split_prefix: str = "test", *,
                   output_subdir: str = "vlm_full_eval", method_name: str | None = None,
-                  seed: int | None = None, **kwargs):
+                  seed: int | None = None,
+                  other_training_datasets: Collection[str] | None = None, **kwargs):
     """Runs full generative evaluation on the experiment's (fine-tuned) model.
 
     Called from run.py test, with `-r best` to load the fine-tuned checkpoint::
@@ -171,13 +174,17 @@ def run_full_eval(experiment, split_prefix: str = "test", *,
         experiment: TrainingExperiment instance from Vidlu.
         split_prefix: Prefix for splits to evaluate ("test", "val").
         output_subdir: Subdirectory under the experiment dir for the results.
-        method_name, seed: See `make_model_info_from_experiment`.
+        method_name, seed, other_training_datasets: See `make_model_info_from_experiment`.
         **kwargs: Passed to `run_eval` (attrs_per_session, ...).
     """
     # Imported here so that importing the package does not import `vidlu.experiments`.
-    from vidlu_irap_gaim.prediction_files import make_model_info_from_experiment
+    from vidlu_irap_gaim.prediction_files import (get_predicted_dataset,
+                                                  make_model_info_from_experiment)
 
-    model_info = make_model_info_from_experiment(experiment, method_name, seed)
+    predicted_dataset = get_predicted_dataset(
+        ds for key, ds in experiment.data.items() if key.startswith(split_prefix))
+    model_info = make_model_info_from_experiment(experiment, predicted_dataset, method_name, seed,
+                                                 other_training_datasets)
     return run_eval(experiment.trainer.model, experiment.data, split_prefix,
                     experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)
 

@@ -134,8 +134,10 @@ def evaluate_agent_predictions(
         dataset_name, split
     )
     print(f"  {len(dataset)} segments in split.")
+    # The training data of the agent's model is not published.
     prediction_file_spec = make_prediction_file_spec(dataset.info, ie.ModelInfo(
         method_name=method_name, training_splits=(), early_stopping_splits=(), seed=seed,
+        other_training_datasets=None,
         details={"configuration": {"predictions_source": str(predictions_file),
                                    **(configuration or {})}}))
     attrs_order = list(attr_to_value_to_class_idx.keys())

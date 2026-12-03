@@ -65,7 +65,8 @@ _EVALUATION_ARGS = dict(interactive=False, print_prompt=False, batch_size=2)
 def test_the_files_record_the_dataset_and_the_predictor(tmp_path, dataset_info):
     """Not the defaults of the arguments that a supplied dataset or predictor makes unused."""
     model_info = ie.ModelInfo(method_name="m", training_splits=("train",),
-                              early_stopping_splits=(), seed=3, details={"checkpoint": "c"})
+                              early_stopping_splits=(), seed=3, other_training_datasets=None,
+                              details={"checkpoint": "c"})
     output_dir = tmp_path / "out"
     result = run_evaluation(_dataset(dataset_info), _predictor(enable_thinking=True,
                                                                temperature=0.5),
@@ -92,7 +93,8 @@ def test_the_files_record_the_dataset_and_the_predictor(tmp_path, dataset_info):
 def test_data_entries_are_evaluated_by_key_prefix(tmp_path, dataset_info):
     data = {"train": _dataset(dataset_info, "train"), "test": _dataset(dataset_info),
             "test_hard": _dataset(dataset_info)}
-    model_info = ie.ModelInfo(method_name="m", training_splits=(), early_stopping_splits=())
+    model_info = ie.ModelInfo(method_name="m", training_splits=(), early_stopping_splits=(),
+                              other_training_datasets=None)
 
     results = run_evaluation_on_data_entries(data, "test", _predictor(), tmp_path, model_info,
                                              **_EVALUATION_ARGS)

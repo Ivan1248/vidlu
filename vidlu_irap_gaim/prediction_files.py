@@ -10,7 +10,8 @@ from pathlib import Path
 import numpy as np
 
 import irap_evaluation as ie
-from irap_data import ClassVocabulary, ContextWindow, load_class_vocabulary
+from irap_data import (VIETNAM_DATASET_NAMES, ClassVocabulary, ContextWindow,
+                       load_class_vocabulary)
 from vidlu.experiments import TrainingExperiment, get_method_string, get_training_config
 from vidlu.metrics import OutputKind
 from vidlu.training import get_training_data
@@ -90,61 +91,117 @@ def make_prediction_file_spec(dataset_info: T.Mapping[str, T.Any],
     return PredictionFileSpec(header, load_class_vocabulary(dataset_info["metadata_dir"]))
 
 
-def _get_parent_datasets(dataset) -> T.Sequence | None:
-    """The datasets that `dataset` is derived from, or `None` if it is not derived from datasets."""
-    if (parts := getattr(dataset, "datasets", None)) is not None:
-        return parts
+#: (dataset name, split name): a split of a known iRAP release.
+DatasetSplit = tuple[str, str]
+
+
+def _get_source_datasets(dataset) -> list:
+    """Return the datasets without parent datasets that `dataset` is derived from, or `dataset`
+    itself. A dataset's parents are its `datasets`, e.g. of a join, or its `data` if that is a
+    dataset, e.g. of a subset. The `info` of a derived dataset is not used, since a join keeps
+    only the `info` of its first dataset."""
+    if (parents := getattr(dataset, "datasets", None)) is not None:
+        return [source for parent in parents for source in _get_source_datasets(parent)]
     data = getattr(dataset, "data", None)
-    return (data,) if hasattr(data, "info") or hasattr(data, "datasets") else None
+    if hasattr(data, "info") or hasattr(data, "datasets"):
+        return _get_source_datasets(data)
+    return [dataset]
 
 
-def _get_split_names(data_key: str, dataset) -> tuple[str, ...]:
-    """The splits of known iRAP releases that the examples of the experiment data entry
+def _get_dataset_splits(data_key: str, dataset) -> tuple[DatasetSplit, ...]:
+    """Return the splits of known iRAP releases that the examples of the experiment data entry
     `data_key` may come from, in order of appearance.
 
-    The splits are taken from the `info` of the datasets that `dataset` is derived from (see
-    `_get_parent_datasets`). The `info` of a derived dataset is not used, since a join keeps only
-    the `info` of its first dataset. A subset of a join is taken to come from all joined splits.
+    The splits are taken from the `info` of the source datasets of `dataset` (see
+    `_get_source_datasets`). A subset of a join is taken to come from all joined splits.
 
     Raises:
         ValueError: If `dataset` is derived from a dataset that is not a split of a known iRAP
             release, e.g. a `ZipDataset`.
     """
-    if (parents := _get_parent_datasets(dataset)) is not None:
-        return tuple(dict.fromkeys(split for parent in parents
-                                   for split in _get_split_names(data_key, parent)))
-    info = getattr(dataset, "info", None)
-    if info is None or not is_irap_dataset(info):
-        raise ValueError(f"The data entry {data_key!r} is derived from a {type(dataset).__name__}"
-                         f" that is not a split of a known iRAP release, so the prediction file"
-                         f" cannot name its split.")
-    return (info["split"],)
+    dataset_splits = []
+    for source in _get_source_datasets(dataset):
+        info = getattr(source, "info", None)
+        if info is None or not is_irap_dataset(info):
+            raise ValueError(f"The data entry {data_key!r} is derived from a"
+                             f" {type(source).__name__} that is not a split of a known iRAP"
+                             f" release, so the prediction file cannot name its split.")
+        dataset_splits.append((info["dataset_name"], info["split"]))
+    return tuple(dict.fromkeys(dataset_splits))
 
 
-def make_model_info_from_experiment(experiment: TrainingExperiment,
-                                    method_name: str | None = None,
-                                    seed: int | None = None) -> ie.ModelInfo:
-    """The `irap_evaluation.ModelInfo` of the experiment's model as constructed, e.g. as loaded by
-    `run.py test`. Its details hold the experiment directory under 'checkpoint' and, under
-    'training_config', the training configuration (see `vidlu.experiments.get_training_config`)
-    with the experiment suffix.
+def get_predicted_dataset(datasets: T.Iterable) -> str:
+    """Return the iRAP dataset of the data entries whose predictions a model writes.
+
+    Raises:
+        ValueError: If they are not of one known iRAP dataset.
+    """
+    names = {ds.info.get("dataset_name") for ds in datasets}
+    if len(names) != 1 or None in names:
+        raise ValueError(f"The predicted data entries must be of one known iRAP dataset, not of"
+                         f" {sorted(map(str, names))}.")
+    return names.pop()
+
+
+def is_build_of(dataset_name: str, predicted_dataset: str) -> bool:
+    """Whether `dataset_name` is `predicted_dataset` or another build of it, e.g. of iRAP-Vietnam,
+    whose splits count as the splits of the same names."""
+    return dataset_name == predicted_dataset or (
+        {dataset_name, predicted_dataset} <= set(VIETNAM_DATASET_NAMES))
+
+
+def make_model_info_from_experiment(
+        experiment: TrainingExperiment, predicted_dataset: str, method_name: str | None = None,
+        seed: int | None = None,
+        other_training_datasets: T.Collection[str] | None = None) -> ie.ModelInfo:
+    """Make the `irap_evaluation.ModelInfo` of the experiment's model as constructed, e.g. as
+    loaded by `run.py test`. Its details hold the experiment directory under 'checkpoint' and,
+    under 'training_config', the training configuration (see
+    `vidlu.experiments.get_training_config`) with the experiment suffix.
+
+    The training and early stopping splits are those of `predicted_dataset` or another build of
+    it (`is_build_of`) that the loaded checkpoint was trained or selected on. A split that it was
+    both trained and selected on is a training split. Without a checkpoint, no split was used,
+    or, with `--params`, the training splits are unknown.
 
     Args:
+        predicted_dataset: The iRAP dataset that the model predicts, e.g. `"iRAP-BH"`.
         method_name: Defaults to the method string of the training configuration (see
             `vidlu.experiments.get_method_string`) followed by `get_checkpoint_name_suffix`, so
             that the initial parameters and the best and the last checkpoint of a run are
             different methods with differently named prediction files.
         seed: Defaults to the training seed (`run.py -s`) if a checkpoint was loaded, else None.
+        other_training_datasets: The other datasets that the model or its initial parameters
+            were trained on, e.g. `("LVD-1689M", "iRAP-BH")`, None if unknown. The experiment
+            does not know those of its initial parameters, e.g. of pretrained weights.
+
+    Raises:
+        ValueError: If `other_training_datasets` lacks a dataset other than `predicted_dataset`
+            that the checkpoint was trained or selected on.
     """
     training_args = experiment.training_args
     if seed is None and experiment.checkpoint_resumption is not None:
         seed = training_args.seed
-    training_splits, early_stopping_splits = _get_training_split_names(experiment)
+    training, early_stopping = _get_experiment_dataset_splits(experiment)
+    if other_training_datasets is not None and (missing := sorted(
+            {d for d, _ in training + early_stopping} - {predicted_dataset}
+            - set(other_training_datasets))):
+        raise ValueError(f"The other training datasets {sorted(other_training_datasets)} lack"
+                         f" {missing}, which the checkpoint was trained or selected on.")
+    if experiment.checkpoint_resumption is None and training_args.params is not None:
+        training_splits = None  # The parameters may have been fitted on any split.
+    else:
+        training_splits = tuple(dict.fromkeys(
+            split for d, split in training if is_build_of(d, predicted_dataset)))
+    early_stopping_splits = tuple(dict.fromkeys(
+        split for d, split in early_stopping
+        if is_build_of(d, predicted_dataset) and split not in (training_splits or ())))
     training_config = dict(get_training_config(training_args),
                            experiment_suffix=training_args.experiment_suffix)
     return ie.ModelInfo(
         method_name=method_name or _get_default_method_name(experiment),
         training_splits=training_splits, early_stopping_splits=early_stopping_splits, seed=seed,
+        other_training_datasets=other_training_datasets,
         details={"checkpoint": str(experiment.cpman.experiment_dir),
                  "training_config": training_config})
 
@@ -158,7 +215,8 @@ def make_seq_enh_model_info(base_model_info: ie.ModelInfo, configuration_id: str
     stages combined by `irap_evaluation.make_composite_model_info`.
 
     Args:
-        base_model_info: See `make_model_info_from_experiment`.
+        base_model_info: See `make_model_info_from_experiment`. Its other training datasets are
+            kept, since the LSTMs are trained only on the predicted dataset.
         configuration_id: Identifies the sequential enhancement configuration, e.g.
             `kacan_paper_<hash>`.
         lstm_training_splits, lstm_early_stopping_splits: The splits that the LSTMs were
@@ -166,7 +224,8 @@ def make_seq_enh_model_info(base_model_info: ie.ModelInfo, configuration_id: str
         seq_enh_details: Added to the details under 'seq_enh'.
     """
     lstm_model_info = ie.ModelInfo(configuration_id, training_splits=lstm_training_splits,
-                                   early_stopping_splits=lstm_early_stopping_splits)
+                                   early_stopping_splits=lstm_early_stopping_splits,
+                                   other_training_datasets=())
     return ie.make_composite_model_info(
         [base_model_info, lstm_model_info],
         method_name=f"{base_model_info.method_name}+{configuration_id}",
@@ -186,28 +245,22 @@ def _get_default_method_name(experiment: TrainingExperiment) -> str:
             + get_checkpoint_name_suffix(experiment.checkpoint_resumption))
 
 
-def _get_training_split_names(
+def _get_experiment_dataset_splits(
     experiment: TrainingExperiment,
-) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
-    """The `training_splits` and `early_stopping_splits` (see `irap_evaluation.ModelInfo`) of the
-    experiment's model as constructed.
-
-    A split that ranks the checkpoints and that the model was also fitted on is a training split,
-    not an early stopping split.
-    """
+) -> tuple[tuple[DatasetSplit, ...], tuple[DatasetSplit, ...]]:
+    """Return the dataset splits that the loaded checkpoint of the experiment was trained on and
+    selected on, none if no checkpoint is loaded."""
     if experiment.checkpoint_resumption is None:
-        # Initial parameters were fitted on nothing in the data, or on data that is not known.
-        return (() if experiment.training_args.params is None else None), ()
+        return (), ()
     data = experiment.data
-    training_splits = tuple(dict.fromkeys(  # e.g. a labeled subset and the rest of "train"
-        split for key, ds in get_training_data(data).items()
-        for split in _get_split_names(key, ds)))
+    training = tuple(dict.fromkeys(  # e.g. a labeled subset and the rest of "train"
+        dataset_split for key, ds in get_training_data(data).items()
+        for dataset_split in _get_dataset_splits(key, ds)))
     if experiment.checkpoint_resumption == "last":
-        return training_splits, ()
+        return training, ()
     if (key := experiment.checkpoint_val_data_key) is None:
         raise ValueError("The best checkpoint was loaded, but no data entry ranks checkpoints.")
-    return training_splits, tuple(s for s in _get_split_names(key, data[key])
-                                  if s not in training_splits)
+    return training, _get_dataset_splits(key, data[key])
 
 
 def _write_predictions_to_dir(output_dir: str | Path, predictions: ie.Predictions,

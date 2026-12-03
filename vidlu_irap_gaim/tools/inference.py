@@ -27,7 +27,7 @@ from vidlu.utils.misc import RemovableHandle
 from vidlu.utils.collections import NameDict
 
 from vidlu_irap_gaim.prediction_files import (check_output_kind_storable,
-                                              get_checkpoint_name_suffix,
+                                              get_checkpoint_name_suffix, get_predicted_dataset,
                                               make_model_info_from_experiment,
                                               make_prediction_file_spec, write_predictions)
 from vidlu_irap_gaim.tools.vis_utils import (
@@ -337,6 +337,7 @@ def run(
     save_predictions: bool = False,
     method_name: str | None = None,
     seed: int | None = None,
+    other_training_datasets: T.Collection[str] | None = None,
     output_kind: OutputKind | None = None,
 ) -> dict[str, T.Any]:
     """
@@ -365,7 +366,7 @@ def run(
             `<method>[_seed<seed>].<split>.predictions.parquet`.
             Needs a split of a known release and logit or probability outputs. The model in it is
             described by `make_model_info_from_experiment`.
-        method_name, seed: See `make_model_info_from_experiment`.
+        method_name, seed, other_training_datasets: See `make_model_info_from_experiment`.
         output_kind: What the evaluation step outputs. None takes the step's own declaration
             (see `get_output_kind`).
 
@@ -424,7 +425,9 @@ def run(
     if save_predictions:
         check_output_kind_storable(output_kind)
         prediction_file_spec = make_prediction_file_spec(
-            dataset.info, make_model_info_from_experiment(experiment, method_name, seed))
+            dataset.info, make_model_info_from_experiment(
+                experiment, get_predicted_dataset([dataset]), method_name, seed,
+                other_training_datasets))
         output_collector = _OutputCollector()
 
     default_out_dir_name = (
