@@ -1,7 +1,7 @@
 """
 Report the number of segments in each split of the iRAP datasets.
 
-Loads each release (iRAP-BH, iRAP-Vietnam) via its factory and prints a table of
+Loads each dataset (iRAP-BH and the iRAP-Vietnam builds) via its factory and prints a table of
 per-split sizes plus per-dataset totals. Sizes reflect the default options of the
 factories (e.g. BH's N-context filter is off by default), so the numbers match the
 `n` reported by the metrics of a run with the default data options. Only metadata is
@@ -12,7 +12,7 @@ imports, is avoided. This script needs only the installed `irap_data`:
 
     IRAP_HOME=~/data/datasets python vidlu_irap_gaim/tools/dataset_split_sizes.py
     IRAP_HOME=~/data/datasets python vidlu_irap_gaim/tools/dataset_split_sizes.py --markdown
-    IRAP_HOME=~/data/datasets python vidlu_irap_gaim/tools/dataset_split_sizes.py --datasets bh --json sizes.json
+    IRAP_HOME=~/data/datasets python vidlu_irap_gaim/tools/dataset_split_sizes.py --datasets iRAP-BH --json sizes.json
 """
 
 import argparse
@@ -21,21 +21,18 @@ from pathlib import Path
 
 from irap_data import IRAP_DATASET_FACTORIES, make_irap_data_by_name
 
-# Human-readable labels for the registry keys used in the report headings.
-DISPLAY_NAMES = {"bh": "iRAP-BH", "vietnam": "iRAP-Vietnam"}
-
 
 def collect_split_sizes(names):
-    """Return {dataset_name: {split_name: size}} for the requested releases.
+    """Return {dataset_name: {split_name: size}} for the requested datasets.
 
-    A release that fails to load (e.g. its path is not present under IRAP_HOME)
+    A dataset that fails to load (e.g. its path is not present under IRAP_HOME)
     is reported and skipped rather than aborting the whole run.
     """
     sizes = {}
     for name in names:
         try:
             data = make_irap_data_by_name(name)
-        except Exception as e:  # noqa: BLE001 - report and continue past a missing release
+        except Exception as e:  # noqa: BLE001 - report and continue past a missing dataset
             print(f"[warning] could not load '{name}': {type(e).__name__}: {e}")
             continue
         # `data` is dict-like (split name -> IRAPDataset); iterate the splits
@@ -47,9 +44,8 @@ def collect_split_sizes(names):
 def print_table(sizes):
     """Print an aligned per-split, per-dataset table with totals."""
     for name, split_sizes in sizes.items():
-        title = DISPLAY_NAMES.get(name, name)
         width = max((len(s) for s in split_sizes), default=5)
-        print(f"\n{title}")
+        print(f"\n{name}")
         print(f"  {'Split'.ljust(width)}  {'Segments':>10}")
         print(f"  {'-' * width}  {'-' * 10}")
         for split, n in split_sizes.items():
@@ -62,10 +58,9 @@ def print_markdown(sizes):
     print("\n| Dataset | Split | Segments |")
     print("|---|---|---:|")
     for name, split_sizes in sizes.items():
-        title = DISPLAY_NAMES.get(name, name)
         for split, n in split_sizes.items():
-            print(f"| {title} | {split} | {n:,} |")
-        print(f"| {title} | **total** | **{sum(split_sizes.values()):,}** |")
+            print(f"| {name} | {split} | {n:,} |")
+        print(f"| {name} | **total** | **{sum(split_sizes.values()):,}** |")
 
 
 def main():
@@ -79,7 +74,7 @@ def main():
         nargs="+",
         choices=list(IRAP_DATASET_FACTORIES),
         default=list(IRAP_DATASET_FACTORIES),
-        help="Releases to report (default: all).",
+        help="Datasets to report (default: all).",
     )
     parser.add_argument(
         "--markdown", action="store_true", help="Also print a Markdown table."

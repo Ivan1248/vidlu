@@ -7,7 +7,7 @@ is the knob: ``None`` asks for every attribute in one prompt (what fine-tuning
 trains against), ``1`` gives every attribute its own prompt and its own session.
 
 Prompts and scoring come from the dataset's own ``info`` (``vlm_response_scheme``,
-``vlm_attrs_to_include``, set by ``make_vlm_bh_data``), the same source the
+``vlm_attrs_to_include``, set by ``make_vlm_data``), the same source the
 fine-tuning eval step reads, so a zero-shot run and a fine-tuned run cannot end
 up prompting or scoring differently.
 
@@ -44,6 +44,7 @@ from pathlib import Path
 
 import irap_evaluation as ie
 import torch
+from irap_data import BH_DATASET_NAME, IRAP_DATASET_FACTORIES
 from tqdm import tqdm
 
 from vidlu_irap_gaim.vlm.models.base import BaseVLMPredictor, attribute_sessions
@@ -103,7 +104,7 @@ class EvaluationResult:
 
 
 def make_eval_data(
-    dataset_name: str = "bh",
+    dataset_name: str = BH_DATASET_NAME,
     response_scheme: str = "standard",
     detail_level: str | None = None,
     upsampling_factor: int = 1,
@@ -112,15 +113,16 @@ def make_eval_data(
 
     The same factory the fine-tuning run uses, so the standalone CLI and a
     `run.py` experiment evaluate identical datasets with identical prompts.
+
+    Args:
+        dataset_name: A key of `irap_data.IRAP_DATASET_FACTORIES`, e.g. `"iRAP-BH"`.
     """
-    from vidlu_irap_gaim.vlm.finetuning.dataset import (
-        make_vlm_bh_data, make_vlm_vietnam_data)
+    from vidlu_irap_gaim.vlm.finetuning.dataset import make_vlm_data
     from vidlu_irap_gaim.vlm.prompts import DEFAULT_DETAIL_LEVEL
 
-    make = {"bh": make_vlm_bh_data, "vietnam": make_vlm_vietnam_data}[dataset_name]
-    return make(response_scheme=response_scheme,
-                detail_level=detail_level or DEFAULT_DETAIL_LEVEL,
-                upsampling_factor=upsampling_factor)
+    return make_vlm_data(dataset_name, response_scheme=response_scheme,
+                         detail_level=detail_level or DEFAULT_DETAIL_LEVEL,
+                         upsampling_factor=upsampling_factor)
 
 
 def _dataset_has_labels(dataset: T.Any) -> bool:
@@ -371,7 +373,7 @@ def run_evaluation(
 ) -> EvaluationResult:
     """Runs VLM evaluation of a predictor on a dataset.
 
-    If the dataset is a split of a known iRAP release, the parsed predictions are also written
+    If the dataset is a split of a known iRAP dataset, the parsed predictions are also written
     as an `irap_evaluation` prediction file, named by `irap_evaluation.make_prediction_file_name`,
     e.g.
     `<method>.<split>.predictions.parquet`.
@@ -467,7 +469,7 @@ def run_evaluation(
 
     if not is_irap_dataset(dataset.info):
         prediction_file_spec = None
-        print("No prediction file: the dataset is not a split of a known release.")
+        print("No prediction file: the dataset is not a split of a known iRAP dataset.")
     else:
         configuration = dict(model_id=predictor.model_id, detail_level=detail_level,
                              attrs_per_session=attrs_per_session,
@@ -652,7 +654,7 @@ def run_evaluation(
         "truncation_rate": result.truncation_rate,
         "duration_s": duration_s,
         "was_interrupted": was_interrupted,
-        # Absent for a dataset that is not a split of a known release.
+        # Absent for a dataset that is not a split of a known iRAP dataset.
         "dataset": dataset.info.get("dataset_name"),
         "split": dataset.info.get("split"),
         "dataset_identifier": dataset.identifier,
@@ -693,8 +695,9 @@ def main():
     parser.add_argument("--split", choices=["train", "val", "test"], default="test",
                         help="Dataset split to evaluate (default: test)")
 
-    parser.add_argument("--dataset", choices=["bh", "vietnam"], default="bh",
-                        help="Dataset to evaluate (default: bh)")
+    parser.add_argument("--dataset", choices=list(IRAP_DATASET_FACTORIES),
+                        default=BH_DATASET_NAME,
+                        help=f"Dataset to evaluate (default: {BH_DATASET_NAME})")
     parser.add_argument("--output-dir", type=str, default="vlm_results",
                         help="Output directory for results (default: vlm_results)")
     parser.add_argument(

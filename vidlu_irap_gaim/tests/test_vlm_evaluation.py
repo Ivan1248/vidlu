@@ -43,7 +43,7 @@ def dataset_info(tmp_path):
     attr_meta = {"attribute_to_idx": {a: i for i, a in enumerate(ATTR_TO_VALUE_TO_CODE)},
                  "attribute_value_to_irap_number": ATTR_TO_VALUE_TO_CODE}
     (tmp_path / "attribute_metadata.json").write_text(json.dumps(attr_meta), encoding="utf-8")
-    return {"dataset_name": "vietnam", "split": "test",
+    return {"dataset_name": "iRAP-Vietnam-2026-11-26", "split": "test",
             "context_window": ContextWindow.required((0,)), "metadata_dir": str(tmp_path),
             "attr_to_value_to_class_idx": ATTR_TO_VALUE_TO_CLASS_IDX,
             "vlm_response_scheme": make_response_scheme("standard", ATTR_TO_VALUE_TO_CLASS_IDX),
@@ -74,7 +74,7 @@ def test_the_files_record_the_dataset_and_the_predictor(tmp_path, dataset_info):
     assert result.num_samples_completed == 3
     summary = json.loads((output_dir / "summary.json").read_text(encoding="utf-8"))
     assert (summary["dataset"], summary["split"], summary["model_id"]) == \
-           ("vietnam", "test", "stub-model")
+           ("iRAP-Vietnam-2026-11-26", "test", "stub-model")
 
     predictions = ie.read_predictions(output_dir / "m_seed3.test.predictions.parquet")
     assert predictions.segment_ids == ("s0", "s1", "s2")

@@ -76,7 +76,8 @@ def make_semisup_data(
 
     Args:
         base_data: Dataset dict from a make_*_data factory (e.g.
-            ``make_bh_data()`` / ``make_vietnam_data()``), providing
+            ``make_bh_data(use_ncontext_filter=False)`` /
+            ``make_vietnam_data(dataset_name=...)``), providing
             ``train`` / ``val`` / ``test`` (and optionally ``unlabeled_train``).
             ``train`` must be an ``IRAPDataset``.
         labeled_ratio: Fraction of training data to use as labeled (0.0-1.0).

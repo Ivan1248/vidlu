@@ -14,7 +14,7 @@ from vidlu_irap_gaim.prediction_files import (make_model_info_from_experiment,
 
 
 def _split(split):
-    return SimpleNamespace(info={"dataset_name": "bh", "split": split})
+    return SimpleNamespace(info={"dataset_name": "iRAP-BH", "split": split})
 
 
 def _make_training_args(seed=None):
@@ -86,7 +86,7 @@ def _make_dataset_info(metadata_dir, context_window):
                           "attribute_value_to_irap_number": {"A": {"a": 1, "b": 2}}}
     (metadata_dir / "attribute_metadata.json").write_text(json.dumps(attribute_metadata),
                                                           encoding="utf-8")
-    return dict(dataset_name="vietnam", split="val", context_window=context_window,
+    return dict(dataset_name="iRAP-Vietnam-2026-11-26", split="val", context_window=context_window,
                 metadata_dir=str(metadata_dir))
 
 

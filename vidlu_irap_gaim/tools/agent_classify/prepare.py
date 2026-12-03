@@ -16,6 +16,8 @@ The agent then writes ``agent_predictions_<ds>_<split>.json``, which
 import json
 from pathlib import Path
 
+from irap_data import BH_DATASET_NAME
+
 
 def _build_segment_entries(dataset, limit: int | None) -> list[dict]:
     """Build the segment list with absolute image paths and context image paths."""
@@ -68,7 +70,7 @@ def _render_prompt(
     lines = [
         "# iRAP Road Attribute Classification Task",
         "",
-        f"**Dataset:** {dataset_name.upper()}  **Split:** {split}  **Attributes:** {num_attrs}",
+        f"**Dataset:** {dataset_name}  **Split:** {split}  **Attributes:** {num_attrs}",
         "",
         "---",
         "",
@@ -133,7 +135,7 @@ def _render_prompt(
 
 
 def prepare_agent_tasks(
-    dataset_name: str = "bh",
+    dataset_name: str = BH_DATASET_NAME,
     split: str = "test",
     output_dir: str | Path = "agent_tasks",
     limit: int | None = None,
@@ -142,7 +144,7 @@ def prepare_agent_tasks(
     """Generate ``agent_tasks.json`` and ``agent_prompt_rendered.md``.
 
     Args:
-        dataset_name: ``"bh"`` or ``"vietnam"``.
+        dataset_name: A key of ``irap_data.IRAP_DATASET_FACTORIES``, e.g. ``"iRAP-BH"``.
         split: Dataset split (``"train"``, ``"val"``, ``"test"``).
         output_dir: Directory to write the generated files.
         limit: Maximum number of segments to include (default: all).
@@ -157,7 +159,7 @@ def prepare_agent_tasks(
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = agent_artifact_paths(output_dir, dataset_name, split)
 
-    print(f"Loading {dataset_name.upper()} dataset (split={split})...")
+    print(f"Loading {dataset_name} dataset (split={split})...")
     dataset, attr_to_value_to_class_idx, attrs_to_include = load_split_and_attrs(
         dataset_name, split
     )

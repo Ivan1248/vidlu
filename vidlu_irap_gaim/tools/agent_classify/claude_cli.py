@@ -330,7 +330,7 @@ def run_claude_classification(
     configuration.
 
     Args:
-        dataset_name: ``"bh"`` or ``"vietnam"``.
+        dataset_name: A key of ``irap_data.IRAP_DATASET_FACTORIES``, e.g. ``"iRAP-BH"``.
         split: Dataset split (``"train"``, ``"val"``, ``"test"``).
         output_dir: Directory of the call log and the predictions file.
         model: The ``claude --model`` value. A full model ID keeps a resumed run on one model.

@@ -37,10 +37,10 @@ def load_split_and_attrs(dataset_name: str, split: str):
     The subset comes from the dataset's own metadata via ``filter_labeled_attrs``
     — the single source of truth shared with ``get_irap_metrics`` and the VLM data
     factories. It drops attributes with no labeled sample in the split (e.g.
-    IRAP-Vietnam's BH-only attributes); a no-op for IRAP-BH.
+    iRAP-Vietnam's BH-only attributes); a no-op for iRAP-BH.
 
     Args:
-        dataset_name: ``"bh"`` or ``"vietnam"``.
+        dataset_name: A key of ``irap_data.IRAP_DATASET_FACTORIES``, e.g. ``"iRAP-BH"``.
         split: Dataset split (``"train"``, ``"val"``, ``"test"``).
 
     Returns:

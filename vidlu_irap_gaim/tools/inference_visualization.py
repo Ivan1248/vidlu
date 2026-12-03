@@ -144,9 +144,11 @@ def run(args) -> None:
 
 def parse_args(argv: Sequence[str] | None = None):
     p = argparse.ArgumentParser(description="IRAP BH inference + visualization (vidlu_irap_gaim)")
-    p.add_argument("--dataset_dir", type=str, default=None, help="Path to IRAP_BIH (optional; else from IRAP_HOME)")
+    p.add_argument("--dataset_dir", type=str, default=None,
+                   help="Path to the iRAP-BH dataset (optional; else $IRAP_HOME/iRAP-BH)")
     p.add_argument(
-        "--metadata_dir", type=str, default=None, help="Path to IRAP_BIH_METADATA (optional; else from IRAP_HOME)"
+        "--metadata_dir", type=str, default=None,
+        help="Path to the iRAP-BH metadata (optional; else the dataset directory)"
     )
     p.add_argument(
         "--use_ncontext_filter", action="store_true",

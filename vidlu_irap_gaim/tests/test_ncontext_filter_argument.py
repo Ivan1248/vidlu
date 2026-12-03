@@ -1,5 +1,5 @@
-"""Tests of the required `use_ncontext_filter` argument of the BH data factories, and of the
-`--pre` expression in the README that makes data strings without the argument use the filter."""
+"""Tests of the `--pre` expressions in the README that make the data strings of earlier runs,
+without the `use_ncontext_filter` argument, load the iRAP-BH segments of the N-context filter."""
 
 import re
 from pathlib import Path
@@ -8,7 +8,6 @@ import pytest
 
 import vidlu_irap_gaim
 from vidlu.factories import factories
-from vidlu_irap_gaim.vlm.finetuning import dataset as vlm_dataset
 
 README_PATH = Path(vidlu_irap_gaim.__file__).parent / "README.md"
 
@@ -17,8 +16,8 @@ class FactoryCalled(Exception):
     pass
 
 
-def raise_factory_called(**kwargs):
-    raise FactoryCalled(kwargs)
+def raise_factory_called(*args, **kwargs):
+    raise FactoryCalled(args, kwargs)
 
 
 def get_readme_pre_expression(factory_name):
@@ -35,17 +34,23 @@ def test_readme_pre_expression_makes_bare_bh_data_strings_filtered(monkeypatch, 
     namespace = factories.make_namespace("", get_readme_pre_expression("make_bh_data"))
     with pytest.raises(FactoryCalled) as call:
         factories.factory_eval(data_string, namespace)
-    assert call.value.args[0] == dict(use_ncontext_filter=True)
+    assert call.value.args == ((), dict(use_ncontext_filter=True))
 
 
-def test_make_vlm_bh_data_requires_use_ncontext_filter():
-    with pytest.raises(TypeError, match="use_ncontext_filter"):
-        vlm_dataset.make_vlm_bh_data()
-
-
-@pytest.mark.parametrize("use_ncontext_filter", [False, True])
-def test_make_vlm_bh_data_passes_use_ncontext_filter(monkeypatch, use_ncontext_filter):
-    monkeypatch.setattr(vlm_dataset, "make_bh_data", raise_factory_called)
+@pytest.mark.parametrize("data_string, use_ncontext_filter", [
+    ("irap_gaim.make_vlm_bh_data()", True),
+    ("irap_gaim.make_vlm_bih_data(detail_level='attr')", True),
+    ("irap_gaim.make_vlm_bh_data(use_ncontext_filter=False)", False)])
+def test_readme_pre_expression_defines_the_former_vlm_bh_data_factories(
+        monkeypatch, data_string, use_ncontext_filter):
+    monkeypatch.setattr(vidlu_irap_gaim, "make_vlm_data", raise_factory_called)
+    # The `--pre` expression sets them on the module, and monkeypatch removes them afterwards.
+    for name in ("make_vlm_bh_data", "make_vlm_bih_data"):
+        monkeypatch.setattr(vidlu_irap_gaim, name, None, raising=False)
+    namespace = factories.make_namespace("", get_readme_pre_expression("make_vlm_bh_data"))
     with pytest.raises(FactoryCalled) as call:
-        vlm_dataset.make_vlm_bh_data(use_ncontext_filter=use_ncontext_filter, frame_fit=None)
-    assert call.value.args[0] == dict(use_ncontext_filter=use_ncontext_filter, frame_fit=None)
+        factories.factory_eval(data_string, namespace)
+    args, kwargs = call.value.args
+    assert args == ("iRAP-BH",)
+    assert kwargs.pop("use_ncontext_filter") == use_ncontext_filter
+    assert kwargs == ({"detail_level": "attr"} if "detail_level" in data_string else {})

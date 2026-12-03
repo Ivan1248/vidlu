@@ -6,29 +6,31 @@ exposes two subcommands:
 
     # 1. Build the task list + prompt for the agent.
     python -m vidlu_irap_gaim.tools.agent_classify prepare \\
-        --dataset bh --split test --output-dir ./agent_run/
+        --dataset iRAP-BH --split test --output-dir ./agent_run/
 
     # 2. (the agent reads the prompt, classifies, and writes
-    #     agent_predictions_bh_test.json into ./agent_run/)
+    #     agent_predictions_iRAP-BH_test.json into ./agent_run/)
 
     # 3. Score the agent's predictions against ground truth. `prepare` prints this
     #    exact command, with --predictions pointing at the file the agent wrote.
     python -m vidlu_irap_gaim.tools.agent_classify evaluate \\
-        --dataset bh --split test \\
-        --predictions ./agent_run/agent_predictions_bh_test.json
+        --dataset iRAP-BH --split test \\
+        --predictions ./agent_run/agent_predictions_iRAP-BH_test.json
 
 Alternatively, the ``claude`` subcommand runs Claude Code itself, one ``claude -p`` call per
 segment (see ``claude_cli.py``), without the ``prepare`` step, and evaluates the predictions. It
 writes the prediction file when it has classified the whole split:
 
     python -m vidlu_irap_gaim.tools.agent_classify claude \\
-        --dataset vietnam --split val --output-dir ./claude_run/ \\
+        --dataset iRAP-Vietnam-2026-11-26 --split val --output-dir ./claude_run/ \\
         --model claude-sonnet-5-5 --frame-size default --effort high --limit 50
 
 Artifact file names are defined once in ``_common.agent_artifact_paths``.
 """
 
 import argparse
+
+from irap_data import BH_DATASET_NAME, IRAP_DATASET_FACTORIES
 
 from .claude_cli import run_claude_classification
 from .prepare import prepare_agent_tasks
@@ -91,8 +93,8 @@ def main():
 
     # Args common to both subcommands, declared once.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--dataset", choices=["bh", "vietnam"], default="bh",
-                        help="Dataset (default: bh)")
+    common.add_argument("--dataset", choices=list(IRAP_DATASET_FACTORIES),
+                        default=BH_DATASET_NAME, help=f"Dataset (default: {BH_DATASET_NAME})")
     common.add_argument("--split", choices=["train", "val", "test"], default="test",
                         help="Dataset split (default: test)")
     common.add_argument("--output-dir", default="agent_run",

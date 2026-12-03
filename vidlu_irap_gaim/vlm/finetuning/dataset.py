@@ -12,12 +12,11 @@ import torch.nn.functional as F
 from irap_data import Dataset, LazyDict
 
 from irap_data.attrs import get_attrs_to_include, filter_labeled_attrs
-from irap_data import make_bh_data, make_vietnam_data
+from irap_data import make_irap_data_by_name
 from vidlu_irap_gaim.class_frequencies import compute_attr_to_most_common_class_idx
 from vidlu_irap_gaim.vlm.prompts import DEFAULT_DETAIL_LEVEL
 from vidlu_irap_gaim.vlm.response_scheme import (
     ResponseScheme,
-    registry,
     SPARSE_SCHEME_NAMES,
     SparseDefaultInstruction,
     get_response_scheme_name,
@@ -61,7 +60,7 @@ def vlm_config_from_dataset(dataset) -> VLMDatasetConfig:
         raise RuntimeError(
             f"Dataset {getattr(dataset, 'identifier', dataset)!r} carries no"
             f" {INFO_RESPONSE_SCHEME}/{INFO_ATTRS_TO_INCLUDE} on `info`. Ensure it was"
-            f" created with make_vlm_bh_data() / make_vlm_vietnam_data().")
+            f" created with make_vlm_data().")
     info = dataset.info
     return VLMDatasetConfig(
         response_scheme=getattr(info, INFO_RESPONSE_SCHEME),
@@ -84,7 +83,7 @@ def vlm_config_from_data(data: dict) -> VLMDatasetConfig:
     if dataset is None:
         raise RuntimeError(
             f"No split in {list(data.keys())} carries the VLM prompt configuration on"
-            f" `info`. Ensure the datasets were created with make_vlm_bh_data().")
+            f" `info`. Ensure the datasets were created with make_vlm_data().")
     return vlm_config_from_dataset(dataset)
 
 
@@ -183,112 +182,58 @@ class VLMIrapDataset(Dataset):
         return f"VLM[{self.response_scheme_name}]({base_id})"
 
 
-def make_vlm_bh_data(
+def make_vlm_data(
+    dataset_name: str,
     response_scheme: str | ResponseScheme = DEFAULT_RESPONSE_SCHEME_NAME,
     detail_level: str = DEFAULT_DETAIL_LEVEL,
     val_quick_size: int | None = None,
     attr_to_default_class_idx: dict[str, int] | None = None,
     sparse_default_instruction: SparseDefaultInstruction = "per_attribute",
     upsampling_factor: int = 1,
-    *,
-    use_ncontext_filter: bool,
     **base_data_kwargs,
 ) -> dict[str, VLMIrapDataset]:
-    """Factory for VLM-formatted BH datasets.
+    """Make the VLM datasets of the splits of an iRAP dataset.
 
-    Creates train/val/test datasets that produce examples for VLM fine-tuning. 
-    Tokenization happens in the training step.
+    The datasets produce the examples of VLM fine-tuning and evaluation. Tokenization happens in
+    the training step. The response scheme determines both the format of the training responses
+    and the parser of the evaluation step, which reads it from `info` (see
+    `vlm_config_from_dataset`).
 
-    The chosen response scheme governs both the training response format and the
-    eval-step response parser. The eval step derives the correct scheme
-    automatically from ``dataset.info.vlm_response_scheme``.
+    The prompts and responses cover the attributes with a labeled sample in the training split
+    (`irap_data.attrs.filter_labeled_attrs`, which `get_irap_metrics` also uses), so that the
+    model is not prompted for attributes that cannot be scored, e.g. the BH-only attributes of
+    iRAP-Vietnam.
 
     Args:
+        dataset_name: A key of `irap_data.IRAP_DATASET_FACTORIES`, e.g. `"iRAP-BH"` or
+            `"iRAP-Vietnam-2026-11-26"`.
+        response_scheme: A response scheme, or the name of one in
+            `vlm.response_scheme.registry`, e.g. `"standard"` or `"sparse_indexed"`.
         detail_level: Prompt detail level ("attr_desc_vals", "attr_vals", "attr", "none").
-        val_quick_size: If set, add "val_quick" as first N samples of val for
-            in-epoch quick validation. Use None to disable.
-        response_scheme_name: Short name of the response scheme to use.
-            One of: {schemes}. Defaults to "standard".
+        val_quick_size: If set, add "val_quick" as the first N samples of val for
+            in-epoch quick validation. None disables it.
         attr_to_default_class_idx: For sparse schemes, mapping of attribute name
             -> default class index. If None and a sparse scheme is selected,
             defaults are computed from the training split (most common class).
         sparse_default_instruction: For sparse schemes, how to describe defaults
             in the prompt: "per_attribute" (Default: X per attr) or "no_none_not"
             (generic instruction for values starting with No/None/Not).
-        use_ncontext_filter: Whether to keep only the segments of the original code's N-context
-            filter (see ``irap_data.make_bh_data``).
-        **base_data_kwargs: Other keyword arguments of the ``irap_data`` factory, e.g.
-            ``frame_fit`` or ``input_dim_rgb`` (see ``irap_data.make_irap_data``).
+        upsampling_factor: The factor by which the images are upsampled before the processor
+            of the model.
+        **base_data_kwargs: Keyword arguments of the `irap_data` factory of the dataset (see
+            `irap_data.make_irap_data_by_name`), e.g. `frame_fit`, or `use_ncontext_filter=True`
+            for the segments of the N-context filter of iRAP-BH, which its preset does not apply.
 
     Returns:
-        Dictionary with "train", "val", "test" VLMIrapDataset instances.
-        Optionally includes "val_quick" when val_quick_size is set.
+        The `VLMIrapDataset` of each split of the dataset, and "val_quick" if `val_quick_size`
+        is set.
 
     Usage in run.py::
-        "irap_gaim.make_vlm_bh_data(use_ncontext_filter=False)"
-        "irap_gaim.make_vlm_bh_data(response_scheme='sparse_indexed', use_ncontext_filter=False)"
-        "irap_gaim.make_vlm_bh_data(detail_level='attr_vals', val_quick_size=100, use_ncontext_filter=False)"
-    """.format(schemes=", ".join(f'"{k}"' for k in sorted(registry)))
-    base_data = make_bh_data(use_ncontext_filter=use_ncontext_filter, **base_data_kwargs)
-    return _make_vlm_data(
-        base_data,
-        response_scheme=response_scheme,
-        detail_level=detail_level,
-        val_quick_size=val_quick_size,
-        attr_to_default_class_idx=attr_to_default_class_idx,
-        sparse_default_instruction=sparse_default_instruction,
-        upsampling_factor=upsampling_factor,
-    )
-
-
-def make_vlm_vietnam_data(
-    response_scheme: str | ResponseScheme = DEFAULT_RESPONSE_SCHEME_NAME,
-    detail_level: str = DEFAULT_DETAIL_LEVEL,
-    val_quick_size: int | None = None,
-    attr_to_default_class_idx: dict[str, int] | None = None,
-    sparse_default_instruction: SparseDefaultInstruction = "per_attribute",
-    upsampling_factor: int = 1,
-    **base_data_kwargs,
-) -> dict[str, VLMIrapDataset]:
-    """Factory for VLM-formatted IRAP-Vietnam datasets.
-
-    Twin of :func:`make_vlm_bh_data` that builds from :func:`make_vietnam_data`.
-    Attributes with no labeled sample in Vietnam (its BH-only attributes, e.g. the
-    flow attributes, Roadworks, Upgrade cost) are dropped from ``attrs_to_include``
-    via :func:`filter_labeled_attrs`, so prompts and ground-truth responses only
-    cover scoreable attributes. See :func:`make_vlm_bh_data` for the shared
-    arguments.
+        "irap_gaim.make_vlm_data('iRAP-BH')"
+        "irap_gaim.make_vlm_data('iRAP-BH', response_scheme='sparse_indexed')"
+        "irap_gaim.make_vlm_data('iRAP-Vietnam-2026-11-26', detail_level='attr_vals', val_quick_size=100)"
     """
-    base_data = make_vietnam_data(**base_data_kwargs)
-    return _make_vlm_data(
-        base_data,
-        response_scheme=response_scheme,
-        detail_level=detail_level,
-        val_quick_size=val_quick_size,
-        attr_to_default_class_idx=attr_to_default_class_idx,
-        sparse_default_instruction=sparse_default_instruction,
-        upsampling_factor=upsampling_factor,
-    )
-
-
-def _make_vlm_data(
-    base_data: dict,
-    *,
-    response_scheme: str | ResponseScheme,
-    detail_level: str,
-    val_quick_size: int | None,
-    attr_to_default_class_idx: dict[str, int] | None,
-    sparse_default_instruction: SparseDefaultInstruction,
-    upsampling_factor: int,
-) -> dict[str, VLMIrapDataset]:
-    """Shared core: wrap the train/val/test splits of ``base_data`` as VLM datasets.
-
-    The attribute subset is derived from the dataset's own metadata via
-    :func:`filter_labeled_attrs`, the single source of truth shared with
-    ``get_irap_metrics`` so the two never disagree. It drops attributes with no
-    labeled sample in the dataset (e.g. IRAP-Vietnam's BH-only attributes), so the
-    model is never prompted for attributes that can't be scored.
-    """
+    base_data = make_irap_data_by_name(dataset_name, **base_data_kwargs)
     attr_to_value_to_class_idx = base_data["train"].info.attr_to_value_to_class_idx
     attrs_to_include = list(
         filter_labeled_attrs(get_attrs_to_include(), base_data["train"].info.attr_to_num_labeled)

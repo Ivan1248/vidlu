@@ -10,7 +10,7 @@ except ModuleNotFoundError as _e:
     ) from _e
 
 # Data factories and their arguments (re-exported so they resolve in factory expressions,
-# e.g. "irap_gaim.get_irap_metrics(irap_gaim.make_vietnam_data()['train'])")
+# e.g. "irap_gaim.get_irap_metrics(irap_gaim.make_irap_data_by_name('iRAP-BH')['train'])")
 from irap_data import (
     ContextWindow,
     InferenceImageDataset,
@@ -104,11 +104,9 @@ from .vlm.finetuning import (
     VLMTrainStep,
     load_base_classifier,
     load_finetuned_classifier,
-    make_vlm_bh_data,
-    make_vlm_vietnam_data,
+    make_vlm_data,
 )
 
-# Former names of the iRAP-BH factories. Experiment paths contain the data factory expression,
-# so these keep the run.py commands of earlier runs valid for resuming and evaluation.
+# Former name of the iRAP-BH factory. Experiment paths contain the data factory expression, so
+# this keeps the run.py commands of earlier runs valid for resuming and evaluation.
 make_bih_data = make_bh_data
-make_vlm_bih_data = make_vlm_bh_data

@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from irap_data import BH_DATASET_NAME
+
 
 @dataclass
 class AgentEvaluationResult:
@@ -75,7 +77,7 @@ def _parse_agent_prediction(
 
 def evaluate_agent_predictions(
     predictions_file: str | Path,
-    dataset_name: str = "bh",
+    dataset_name: str = BH_DATASET_NAME,
     split: str = "test",
     output_dir: str | Path = "agent_eval_results",
     method_name: str = "agent",
@@ -93,7 +95,7 @@ def evaluate_agent_predictions(
     Args:
         predictions_file: Path to the agent's predictions JSON (the file
             ``prepare_agent_tasks`` told the agent to write).
-        dataset_name: ``"bh"`` or ``"vietnam"``.
+        dataset_name: A key of ``irap_data.IRAP_DATASET_FACTORIES``, e.g. ``"iRAP-BH"``.
         split: Dataset split to evaluate against.
         output_dir: Where to write ``predictions.json``, ``summary.json`` and the prediction
             file ``<method>[_seed<seed>].<split>.predictions.parquet``. The prediction file holds
@@ -127,7 +129,7 @@ def evaluate_agent_predictions(
         raw_predictions: dict[str, Any] = json.load(f)
     print(f"  {len(raw_predictions)} segments in predictions file.")
 
-    print(f"Loading {dataset_name.upper()} dataset (split={split})...")
+    print(f"Loading {dataset_name} dataset (split={split})...")
     dataset, attr_to_value_to_class_idx, attrs_to_include = load_split_and_attrs(
         dataset_name, split
     )
