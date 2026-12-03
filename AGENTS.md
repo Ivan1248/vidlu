@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Version: 2026-04-20
+Version: 2026-12-02
 
 These are the user rules that all coding agents should follow in this repository.
 
@@ -24,6 +24,7 @@ See [docs/conventions.md](docs/conventions.md) for code style and other conventi
 ## Units and dates
 
 - Prefer SI units.
+- For amounts of data, prefer binary prefixes (KiB, MiB, GiB). Decimal prefixes (kB, MB, GB) are allowed where they fit better.
 - Prefer the YYYY-MM-DD date format.
 
 ## Notes

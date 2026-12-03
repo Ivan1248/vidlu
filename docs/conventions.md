@@ -1,6 +1,6 @@
 # Code conventions
 
-**Date:** 2026-09-09
+**Date:** 2026-12-02
 
 Conventions for keeping the Vidlu codebase consistent. The patterns below already exist in the code; this document makes them explicit.
 
@@ -153,6 +153,7 @@ Prefer composing callables with `Partial`, `tree_partial`, and `ArgTree` over in
 
 - Use SI internally. When a non-SI unit is unavoidable, encode it in the name with a snake_case suffix: `duration_s`, `interval_ms`, `angle_deg`.
 - Convert non-SI inputs to SI at the boundary.
+- For amounts of data, such as file and memory sizes, prefer binary prefixes: KiB, MiB, GiB, TiB (powers of 1024 bytes). Decimal prefixes (kB, MB, GB) are allowed where they fit better, for example for transfer rates or where a tool reports decimal units. Encode the unit in the name: `size_bytes`, `shard_size_gib`.
 - Use `YYYY-MM-DD` for dates in filenames, docstrings, and notes.
 
 ---
@@ -188,7 +189,7 @@ Where this section is silent, follow the [Google developer documentation style g
 - Google-style docstrings (`"""..."""` with `Args:` / `Returns:` / `Raises:`) for every public class and for functions whose behaviour isn't obvious from the signature. Skip self-documenting methods.
 - Document non-obvious parameter contracts: tensor shape (e.g. `(N, C, H, W)`), value range (e.g. `[0, 1]`), or convention.
 - Prefer a more descriptive identifier over an inline comment. Add a comment only for rationale a name cannot carry, and explain *why*, not *what*.
-- Function docstrings should be descriptive rather than imperative statements (e.g. "Computes the confusion matrix across all batches.", not "Compute the confusion matrix").
+- The first sentence of a function docstring says what the function does, as a command in the imperative mood, as [PEP 257](https://peps.python.org/pep-0257/#one-line-docstrings) asks: "Compute the confusion matrix across all batches.", not "Computes …" or a noun phrase for the output such as "The confusion matrix.". A property is documented like an attribute, with a noun phrase: "The number of classes.", not "Return the number of classes." ([Google Python Style Guide § 3.8.3](https://google.github.io/styleguide/pyguide.html#383-functions-and-methods)).
 - Use two spaces before an inline comment: `x = 1.0  # learning rate`.
 - Section banner comments can divide long files:
   ```python
