@@ -1,6 +1,6 @@
 import pytest
 
-from vidlu.experiments import get_main_metric_value
+from vidlu.experiments.experiment import get_main_metric_value
 
 
 def test_the_first_main_metric_is_used():

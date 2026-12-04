@@ -144,7 +144,7 @@ def make_output_datasets(exp, output_data: str | None, dirs) -> dict:
         datasets = dict(exp.data)
     else:
         from vidlu import factories
-        from vidlu.experiments import make_factory_namespace
+        from vidlu.experiments.experiment import make_factory_namespace
 
         training_args = exp.training_args
         datasets = dict(factories.get_prepared_data_for_trainer(
@@ -307,7 +307,7 @@ def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_of
     Returns:
         TrainingExperimentFactoryArgs instance.
     """
-    from vidlu.experiments import TrainingExperimentFactoryArgs
+    from vidlu.experiments.experiment import TrainingExperimentFactoryArgs
 
     offsets_str = str(tuple(context_offsets)).replace(" ", "")
     input_types_str = str(tuple(lstm_options.input_types)).replace(" ", "")
@@ -443,7 +443,7 @@ def _train_lstm_experiment(args, dirs) -> LSTMExperimentResult:
     """Builds and trains one LSTM experiment, and evaluates its best checkpoint on the
     validation and test splits, and the checkpoint of every evaluated epoch
     (`get_per_epoch_metrics`). A finished experiment is only evaluated."""
-    from vidlu.experiments import get_experiment_command, open_experiment, seed_rngs
+    from vidlu.experiments.experiment import get_experiment_command, open_experiment, seed_rngs
     from vidlu.training import get_training_data
 
     print("\nLSTM experiment command (standalone-reproducible):\n"
@@ -927,7 +927,7 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         RuntimeError: If the output cache of `train_seq_enh` does not exist, or an LSTM does not
             output logits or predicts other segments than the others.
     """
-    from vidlu.experiments import TrainingExperiment
+    from vidlu.experiments.experiment import TrainingExperiment
     from vidlu.training import get_training_data
 
     from ..prediction_files import (get_predicted_dataset, make_model_info_from_experiment,

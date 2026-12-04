@@ -499,7 +499,7 @@ python run.py train ... \
 | `vidlu/utils/func/updatree.py` | `ArgTree`, `FuncTree`, and related update tree classes |
 | `vidlu/configs/training/trainer_config.py` | `TrainerConfig` class definition |
 | `vidlu/configs/training/_training.py` | Predefined training configurations |
-| `vidlu/experiments.py` | `TrainingExperiment` class that orchestrates training |
+| `vidlu/experiments/experiment.py` | `TrainingExperiment` class that orchestrates training |
 | `vidlu/data/` | Dataset classes and `DatasetFactory` |
 
 ---

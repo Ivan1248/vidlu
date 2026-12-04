@@ -22,79 +22,15 @@ import vidlu.utils.distributed as vud
 
 # from torch.utils.tensorboard import SummaryWriter
 from vidlu import factories
-from vidlu.example_rows import UnsupportedBatchError, make_example_rows
-from vidlu.tracking import TableCell, WandbTracker, get_wandb_run_id_path
+from vidlu.experiments.example_rows import UnsupportedBatchError, make_example_rows
+from vidlu.experiments.tracking import (CheckpointEvaluationTracker, MetricTracker, WandbTracker,
+                                        get_wandb_run_id_path)
 from vidlu.training import CheckpointManager, EpochLoop, IterState, Trainer, get_validation_data
 from vidlu.utils.logger import Logger
 from vidlu.utils.misc import Stopwatch, indent_print, query_user, try_input
 from vidlu.utils.path import to_valid_path
 
 DEFAULT_INTERACT_SHORTCUTS: T.Mapping[str, str] = {"i": "embed()", "skip": "loop.terminate()"}
-
-
-class MetricTracker(T.Protocol):
-    """Optional sink for scalar metrics, images and example tables (e.g. a TensorBoard/W&B
-    backend).
-
-    A no-op seam: `report_metrics` calls this when a tracker is supplied, so a
-    backend can be plugged in later without touching call sites. None is the
-    default everywhere, which disables tracking.
-    """
-
-    def log_scalars(self, metrics: T.Mapping[str, T.Any], step: int,
-                    split: str | None = None) -> None: ...
-
-    def log_images(self, images: T.Mapping[str, T.Any], step: int,
-                   split: str | None = None) -> None: ...
-
-    def log_table(self, name: str, rows: T.Sequence[T.Mapping[str, TableCell]], step: int,
-                  split: str | None = None) -> None: ...
-
-    def finish(self, exit_code: int = 0) -> None: ...
-
-
-def get_checkpoint_evaluation_split_name(
-        split_name: str, checkpoint_resumption: T.Literal["best", "last"] | None) -> str:
-    """Returns the split name under which an evaluation of `split_name` with the loaded
-    checkpoint is tracked: `<split>_best`, `<split>_last`, or `<split>_init` if no checkpoint was
-    loaded (see `TrainingExperiment.checkpoint_resumption`)."""
-    return f"{split_name}_{'init' if checkpoint_resumption is None else checkpoint_resumption}"
-
-
-class CheckpointEvaluationTracker:
-    """A `MetricTracker` that logs evaluations of the model as loaded by an experiment to
-    `tracker` under the split names of `get_checkpoint_evaluation_split_name`, so that they do
-    not mix with the per-epoch history of the training run that `tracker` continues.
-
-    Raises:
-        ValueError: When something is logged without a split name, which would put it among
-            the keys of the training run without a split.
-    """
-
-    def __init__(self, tracker: MetricTracker,
-                 checkpoint_resumption: T.Literal["best", "last"] | None):
-        self.tracker = tracker
-        self.checkpoint_resumption = checkpoint_resumption
-
-    def _get_split_name(self, split: str | None) -> str:
-        if split is None:
-            raise ValueError("A checkpoint evaluation is tracked only with a split name.")
-        return get_checkpoint_evaluation_split_name(split, self.checkpoint_resumption)
-
-    def log_scalars(self, metrics: T.Mapping[str, T.Any], step: int,
-                    split: str | None = None) -> None:
-        self.tracker.log_scalars(metrics, step, split=self._get_split_name(split))
-
-    def log_images(self, images: T.Mapping[str, T.Any], step: int,
-                   split: str | None = None) -> None:
-        self.tracker.log_images(images, step, split=self._get_split_name(split))
-
-    def log_table(self, name: str, rows: T.Sequence[T.Mapping[str, TableCell]], step: int,
-                  split: str | None = None) -> None:
-        self.tracker.log_table(name, rows, step, split=self._get_split_name(split))
-
-    def finish(self, exit_code: int = 0) -> None:
-        self.tracker.finish(exit_code=exit_code)
 
 
 @dataclass
@@ -814,7 +750,7 @@ def make_checkpoint_evaluation_tracker(
 
     Raises:
         FileNotFoundError, ValueError: If the experiment has no tracker run (see
-            `vidlu.tracking.read_wandb_run_id`).
+            `vidlu.experiments.tracking.read_wandb_run_id`).
     """
     if not _this_process_tracks(training_args):
         return None

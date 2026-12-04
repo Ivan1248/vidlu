@@ -9,7 +9,8 @@ from torch.utils.data import DataLoader
 # noinspection PyUnresolvedReferences
 import _context
 from vidlu.data.datasets import MNIST
-from vidlu import models, factories, experiments, metrics
+from vidlu import models, factories, metrics
+from vidlu.experiments.experiment import define_training_loop_actions
 from vidlu.models import initialization
 from vidlu.modules import components
 from vidlu.modules.components import Tent
@@ -81,7 +82,7 @@ for m in [metrics.AverageMetric(name='loss'),
 # Reporting and evaluation during training
 
 logger = logger.Logger()
-experiments.define_training_loop_actions(trainer, data, logger)
+define_training_loop_actions(trainer, data, logger)
 
 # Training and evaluation
 

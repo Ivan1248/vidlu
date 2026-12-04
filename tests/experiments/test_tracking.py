@@ -2,7 +2,7 @@ import numpy as np
 import PIL.Image as pimg
 import pytest
 
-from vidlu.tracking import (
+from vidlu.experiments.tracking import (
     WANDB_RUN_ID_FILE_NAME,
     WandbTracker,
     flatten_scalars,

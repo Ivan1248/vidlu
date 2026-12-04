@@ -12,7 +12,8 @@ import numpy as np
 import irap_evaluation as ie
 from irap_data import (VIETNAM_DATASET_NAMES, ClassVocabulary, ContextWindow,
                        load_class_vocabulary)
-from vidlu.experiments import TrainingExperiment, get_method_string, get_training_config
+from vidlu.experiments.experiment import (TrainingExperiment, get_method_string,
+                                          get_training_config)
 from vidlu.metrics import OutputKind
 from vidlu.training import get_training_data
 
@@ -157,7 +158,7 @@ def make_model_info_from_experiment(
     """Make the `irap_evaluation.ModelInfo` of the experiment's model as constructed, e.g. as
     loaded by `run.py test`. Its details hold the experiment directory under 'checkpoint' and,
     under 'training_config', the training configuration (see
-    `vidlu.experiments.get_training_config`) with the experiment suffix.
+    `get_training_config`) with the experiment suffix.
 
     The training and early stopping splits are those of `predicted_dataset` or another build of
     it (`is_build_of`) that the loaded checkpoint was trained or selected on. A split that it was
@@ -167,7 +168,7 @@ def make_model_info_from_experiment(
     Args:
         predicted_dataset: The iRAP dataset that the model predicts, e.g. `"iRAP-BH"`.
         method_name: Defaults to the method string of the training configuration (see
-            `vidlu.experiments.get_method_string`) followed by `get_checkpoint_name_suffix`, so
+            `get_method_string`) followed by `get_checkpoint_name_suffix`, so
             that the initial parameters and the best and the last checkpoint of a run are
             different methods with differently named prediction files.
         seed: Defaults to the training seed (`run.py -s`) if a checkpoint was loaded, else None.

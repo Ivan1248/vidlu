@@ -3,7 +3,7 @@ import _context
 from functools import partial
 
 import vidlu.transforms.image as vti
-from vidlu.experiments import TrainingExperiment
+from vidlu.experiments.experiment import TrainingExperiment
 
 
 def run(e: TrainingExperiment, cropping_size=None, padding_sizes=None, padding_alignment='center',

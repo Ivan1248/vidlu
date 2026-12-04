@@ -1,7 +1,7 @@
-"""Tests for `vidlu.experiments.report_metrics`: what goes on the console line and what
-reaches the tracker."""
+"""Tests for `vidlu.experiments.experiment.report_metrics`: what goes on the console line and
+what reaches the tracker."""
 
-from vidlu.experiments import report_metrics
+from vidlu.experiments.experiment import report_metrics
 from vidlu.training.trainers import IterState
 from vidlu.utils.logger import Logger
 

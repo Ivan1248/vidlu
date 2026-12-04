@@ -5,7 +5,7 @@ import typing as T
 import torch
 
 import vidlu.data.types as dt
-from vidlu.tracking import PlainTableCell, TableCell
+from vidlu.experiments.tracking import PlainTableCell, TableCell
 from vidlu.transforms.data_preparation import prepared_image_batch_to_pil
 
 
@@ -58,7 +58,7 @@ def make_example_rows(batch, result, max_num_rows: int
     value per example and the value type is renderable:
     - a `vidlu.data.types.Image` batch (N, C, H, W) with values in [0, 1] gives PIL images,
     - a tensor with shape (N,) gives Python scalars,
-    - a list or tuple of length N with `vidlu.tracking.PlainTableCell` elements gives the
+    - a list or tuple of length N with `vidlu.experiments.tracking.PlainTableCell` elements gives the
       elements.
     Other entries, for example logits, scalars such as the loss, or None, are omitted.
 

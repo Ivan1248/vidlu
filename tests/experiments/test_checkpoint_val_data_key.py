@@ -1,6 +1,6 @@
 import pytest
 
-from vidlu.experiments import ValidationCheckpointHandler, get_checkpoint_val_data_key
+from vidlu.experiments.experiment import ValidationCheckpointHandler, get_checkpoint_val_data_key
 
 
 def test_the_first_validation_entry_ranks_checkpoints():

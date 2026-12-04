@@ -3,8 +3,8 @@ from pathlib import Path
 import pytest
 from argparse import Namespace
 
-from vidlu.experiments import (TrainingExperiment, TrainingExperimentFactoryArgs,
-                               training_progress_step)
+from vidlu.experiments.experiment import (TrainingExperiment, TrainingExperimentFactoryArgs,
+                                          training_progress_step)
 from vidlu.training.trainers import IterState
 
 

@@ -177,7 +177,7 @@ def run_full_eval(experiment, split_prefix: str = "test", *,
         method_name, seed, other_training_datasets: See `make_model_info_from_experiment`.
         **kwargs: Passed to `run_eval` (attrs_per_session, ...).
     """
-    # Imported here so that importing the package does not import `vidlu.experiments`.
+    # Imported here so that importing the package does not import `vidlu.experiments.experiment`.
     from vidlu_irap_gaim.prediction_files import (get_predicted_dataset,
                                                   make_model_info_from_experiment)
 

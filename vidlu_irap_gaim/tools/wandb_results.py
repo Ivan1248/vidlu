@@ -1,9 +1,9 @@
 """Copies existing results of a training experiment into the summary of its W&B run, without
-logging steps (`vidlu.tracking.update_wandb_run_summary`):
+logging steps (`vidlu.experiments.tracking.update_wandb_run_summary`):
 
 - the evaluations of the best and the last checkpoint of the base model, under
   `<split>_best/<metric>` and `<split>_last/<metric>`, the keys of evaluations of a loaded
-  checkpoint (`vidlu.experiments.get_checkpoint_evaluation_split_name`);
+  checkpoint (`vidlu.experiments.tracking.get_checkpoint_evaluation_split_name`);
 - the averages of the summaries of sequential enhancement (`seq.pipeline.train_seq_enh`), under
   `seq_enh/<configuration ID>/<split>/<metric>`, and those of the base model on the same
   segments under `seq_enh/<configuration ID>/base_on_seq_enh_segments/<split>/<metric>`.
@@ -17,8 +17,8 @@ import json
 import typing as T
 from pathlib import Path
 
-from vidlu.experiments import get_checkpoint_evaluation_split_name
-from vidlu.tracking import get_wandb_run_path, to_summary_items, update_wandb_run_summary
+from vidlu.experiments.tracking import (get_checkpoint_evaluation_split_name, get_wandb_run_path,
+                                        to_summary_items, update_wandb_run_summary)
 
 from vidlu_irap_gaim.seq.pipeline import get_seq_enh_output_dir
 
@@ -83,10 +83,11 @@ def update_wandb_results(experiment_dir: str | Path, base_results: str | Path | 
 
     Args:
         experiment_dir: The directory of the training experiment, with its W&B run ID (see
-            `vidlu.tracking.get_wandb_run_path`).
+            `vidlu.experiments.tracking.get_wandb_run_path`).
         base_results: A JSON file with the evaluations of the base model,
             `{<checkpoint>: {<split>: {<metric>: <value>}}}`, with the checkpoint "best" or
-            "last". Nested metric values become dotted keys (`vidlu.tracking.flatten_scalars`).
+            "last". Nested metric values become dotted keys
+            (`vidlu.experiments.tracking.flatten_scalars`).
         seq_enh_summaries: Summary files of `train_seq_enh`, named by the configuration ID
             (`seq.pipeline.get_seq_enh_summary_path`). None for all of the experiment.
         dry_run: Whether to only check the run and print the items, without writing.

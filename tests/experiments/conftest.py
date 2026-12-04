@@ -6,7 +6,7 @@ def training_args():
     # Imported here, since pytest loads conftests before collecting, and importing
     # `vidlu.training.trainers` fixes its `NUM_WORKERS`, which `vidlu_irap_gaim/tests/conftest.py`
     # sets through the environment.
-    from vidlu.experiments import TrainingExperimentFactoryArgs
+    from vidlu.experiments.experiment import TrainingExperimentFactoryArgs
 
     return TrainingExperimentFactoryArgs(
         data="make_data()", input_adapter="standardize", model="Model,width=2",

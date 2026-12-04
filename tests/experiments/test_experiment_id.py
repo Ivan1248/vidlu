@@ -2,7 +2,7 @@ import dataclasses as dc
 
 import pytest
 
-from vidlu.experiments import get_experiment_id_parts, get_experiment_path, get_run_id
+from vidlu.experiments.experiment import get_experiment_id_parts, get_experiment_path, get_run_id
 
 
 @pytest.mark.parametrize("experiment_suffix,seed,run_id", [

@@ -1,10 +1,10 @@
-"""Tests for `vidlu.experiments.ExampleReporter`: which batches are reported, under which split
-and step."""
+"""Tests for `vidlu.experiments.experiment.ExampleReporter`: which batches are reported, under
+which split and step."""
 
 from types import SimpleNamespace
 
 from vidlu.data import BatchTuple, Record
-from vidlu.experiments import ExampleReporter
+from vidlu.experiments.experiment import ExampleReporter
 from vidlu.training.trainers import IterState
 from vidlu.utils.logger import Logger
 

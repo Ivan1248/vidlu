@@ -8,7 +8,7 @@ import irap_evaluation as ie
 import pytest
 from irap_data import ContextWindow
 
-from vidlu.experiments import get_method_string
+from vidlu.experiments.experiment import get_method_string
 from vidlu_irap_gaim.prediction_files import (make_model_info_from_experiment,
                                               make_prediction_file_spec)
 

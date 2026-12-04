@@ -16,11 +16,11 @@ import dirs
 import torch
 import torch.distributed as dist
 
-import vidlu.experiments as ve
+import vidlu.experiments.experiment as ve
 import vidlu.torch_utils as vtu
 from vidlu import factories
 from vidlu.data import clean_up_dataset_cache
-from vidlu.experiments import (
+from vidlu.experiments.experiment import (
     TrainingExperiment,
     TrainingExperimentFactoryArgs,
     get_experiment_command,

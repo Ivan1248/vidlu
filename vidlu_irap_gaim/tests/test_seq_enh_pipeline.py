@@ -849,7 +849,7 @@ def test_a_failed_lstm_training_is_not_reported_to_the_tracker_as_successful(tmp
         tracker=tracker, data={"train": []}, cpman=SimpleNamespace(),
         trainer=SimpleNamespace(train=_raise_boom))
 
-    import vidlu.experiments as ve
+    import vidlu.experiments.experiment as ve
     # The args' tracker string cannot name a test double.
     monkeypatch.setattr(ve, "make_tracker", lambda training_args, experiment_dir: tracker)
     monkeypatch.setattr(ve.TrainingExperiment, "from_args",
@@ -860,7 +860,7 @@ def test_a_failed_lstm_training_is_not_reported_to_the_tracker_as_successful(tmp
 
 
 def test_lstm_experiment_end_to_end(tmp_path, monkeypatch):
-    import vidlu.experiments as ve
+    import vidlu.experiments.experiment as ve
 
     tracker = _RecordingTracker()
     # The args' tracker string cannot name a test double.

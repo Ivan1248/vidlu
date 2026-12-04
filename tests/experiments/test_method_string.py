@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from vidlu.experiments import get_method_string
+from vidlu.experiments.experiment import get_method_string
 
 
 def test_the_method_string_is_the_trainer_and_the_model_followed_by_a_hash(training_args):

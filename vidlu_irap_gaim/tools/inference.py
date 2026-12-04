@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from irap_data import IGNORE_LABEL_INDEX
-from vidlu.experiments import TrainingExperiment
+from vidlu.experiments.experiment import TrainingExperiment
 from vidlu.metrics import OutputKind
 from vidlu.utils.misc import RemovableHandle
 from vidlu.utils.collections import NameDict

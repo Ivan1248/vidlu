@@ -9,7 +9,7 @@ from tqdm import tqdm
 
 import vidlu.utils.presentation.visualization as vis
 import vidlu.transforms.image as vti
-from vidlu.experiments import TrainingExperiment
+from vidlu.experiments.experiment import TrainingExperiment
 import numpy as np
 
 

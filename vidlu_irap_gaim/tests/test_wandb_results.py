@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from vidlu.tracking import get_wandb_run_id_path
+from vidlu.experiments.tracking import get_wandb_run_id_path
 from vidlu_irap_gaim.seq.pipeline import get_seq_enh_output_dir
 from vidlu_irap_gaim.tools import wandb_results
 

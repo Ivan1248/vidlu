@@ -40,8 +40,9 @@ CLASSIFIER_CLASSES_BY_DEFAULT_MODEL_ID: dict[str, type[_BaseVLMClassifier]] = {
     c._DEFAULT_MODEL_ID: c for c in CLASSIFIER_CLASSES.values()
 }
 
-# The model is in `separately_saved_state_parts` (see `vidlu.experiments.create_checkpoint_manager`),
-# so it gets a file of its own instead of being packed into the rest of the training state.
+# The model is in `separately_saved_state_parts` (see
+# `vidlu.experiments.experiment.create_checkpoint_manager`), so it gets a file of its own instead
+# of being packed into the rest of the training state.
 MODEL_STATE_FILE_NAME, _MODEL_STATE_INTERFACE = get_file_name_and_interface("model_state")
 
 

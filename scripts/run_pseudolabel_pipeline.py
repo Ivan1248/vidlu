@@ -85,8 +85,9 @@ def _fill(template: str, **kwargs) -> str:
 # ── Checkpoint discovery ──────────────────────────────────────────────────────
 
 # The file that a checkpoint directory stores the model state in. `run.py` saves it separately
-# from the rest of the training state (`vidlu.experiments.create_checkpoint_manager`). Derived
-# rather than spelled out, so a change to the naming cannot leave this silently finding nothing.
+# from the rest of the training state (`vidlu.experiments.experiment.create_checkpoint_manager`).
+# Derived rather than spelled out, so a change to the naming cannot leave this silently finding
+# nothing.
 MODEL_STATE_FILE_NAME, _ = get_file_name_and_interface("model_state")
 
 

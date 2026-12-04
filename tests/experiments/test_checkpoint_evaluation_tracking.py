@@ -11,14 +11,13 @@ from pathlib import Path
 
 import pytest
 
-import vidlu.experiments as ve
-from vidlu.experiments import (
+import vidlu.experiments.experiment as ve
+from vidlu.experiments.experiment import make_checkpoint_evaluation_tracker, make_tracker
+from vidlu.experiments.tracking import (
     CheckpointEvaluationTracker,
     get_checkpoint_evaluation_split_name,
-    make_checkpoint_evaluation_tracker,
-    make_tracker,
+    get_wandb_run_id_path,
 )
-from vidlu.tracking import get_wandb_run_id_path
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "scripts"
 

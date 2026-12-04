@@ -6,7 +6,7 @@ dataset:
 - ``EpochLoop`` (`vidlu/training/trainers.py`) holds the epoch counter, serializes
   it via ``state_dict``/``load_state_dict``, and on ``run(restart=False)`` must
   continue from ``state.epoch + 1`` rather than restarting from 0.
-- ``get_report_iters`` (`vidlu/experiments.py`) selects which epochs get a
+- ``get_report_iters`` (`vidlu/experiments/experiment.py`) selects which epochs get a
   checkpoint. Resume reads the epoch back from whichever checkpoint was saved, so
   the result is independent of ``eval_count``; the only requirement is that the
   final epoch is always checkpointed (so a completed run is recognized as done).
@@ -15,7 +15,7 @@ dataset:
 import pytest
 
 from vidlu.training.trainers import EpochLoop
-from vidlu.experiments import get_report_iters
+from vidlu.experiments.experiment import get_report_iters
 
 
 def _noop_step(loop, batch):

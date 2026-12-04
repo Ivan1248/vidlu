@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader, Dataset
 
 import vidlu.data.types as dt
 from vidlu.data import Record, default_collate
-from vidlu.example_rows import make_example_rows
+from vidlu.experiments.example_rows import make_example_rows
 from vidlu.utils.collections import NameDict
 
 
