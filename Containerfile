@@ -107,7 +107,7 @@ RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir wandb
 # Pinned to a commit, because scripts/podman.sh rebuilds the image at every start: a push to irap-tools
 # would otherwise change the data and evaluation of every new container. Move the pin deliberately.
 # The commit is written in the command itself, so that changing it invalidates the layer cache.
-RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir "irap-data[torch] @ git+https://github.com/Ivan1248/irap-tools@8daede02061623baf25fe3a4d849a0516545b2c1#subdirectory=packages/irap_data" "irap-evaluation[xlsx] @ git+https://github.com/Ivan1248/irap-tools@8daede02061623baf25fe3a4d849a0516545b2c1#subdirectory=packages/irap_evaluation"
+RUN DEBIAN_FRONTEND=noninteractive pip install --no-cache-dir "irap-data[torch] @ git+https://github.com/Ivan1248/irap-tools@6db5b765bb0d8be6da1ad0e0ad7b339bb0737d3e#subdirectory=packages/irap_data" "irap-evaluation[xlsx] @ git+https://github.com/Ivan1248/irap-tools@6db5b765bb0d8be6da1ad0e0ad7b339bb0737d3e#subdirectory=packages/irap_evaluation"
 
 #ENV CUDA_HOME=/usr/local/cuda
 #ENV PATH=${CUDA_HOME}/bin:${PATH}
