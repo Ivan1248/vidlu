@@ -1,6 +1,6 @@
-# Code conventions
+# Conventions
 
-**Date:** 2026-12-03
+**Date:** 2026-12-04
 
 Conventions for keeping the Vidlu codebase consistent. The patterns below already exist in the code; this document makes them explicit.
 
@@ -173,14 +173,19 @@ Prefer composing callables with `Partial`, `tree_partial`, and `ArgTree` over in
 **Content and phrasing.**
 
 - Convey meaning as efficiently as possible: give the essential information, and avoid verbosity, conversational filler, restating what the code plainly says, and redundancy with respect to other documentation.
-- Avoid loose abbreviations in prose: write "implementation" rather than "impl", "configuration" rather than "config" when used as a noun in documentation prose.
-- Use ISO 24495-1:2023 Plain language or ASD-STE100 Simplified Technical English (STE) where it does not detract from meaning. Consider also the Google developer documentation style guide and the Diátaxis framework for structuring information.
+- Do not make text shorter at the cost of an unclear reference. Each pro-form needs an obvious antecedent: "(0 if already reached)", not "(0 if it already does)", and "its value for", not "that of".
+- Avoid loose abbreviations in prose: write "implementation" rather than "impl", "configuration" rather than "config" when used as a noun in documentation prose. Established abbreviations, e.g. "regex", "URL", "SQL" and "CSV", are not loose.
+- **Write for the reader of the text.** Plain language (ISO 24495-1:2023) means that the intended reader understands the text on the first reading. That reader decides which terms are plain.
+  - Developer documentation, docstrings, comments and commit messages: use the standard terms of the field, e.g. "LRU cache", "write lock", "lazily computed", "stale", "enqueue", "parse and validate". Do not paraphrase a precise term into a longer or vaguer description: "computed on first use" for "lazily computed" and "read and check" for "parse and validate" lose information that the standard term carries.
+  - User-facing text, e.g. user guides: use the terms of the users' domain, and define the others where they first appear.
+- Write one topic per sentence, prefer short sentences and the active voice, and use the same word for the same thing. Consider also the Google developer documentation style guide and the Diátaxis framework for structuring information.
 - **Single source of truth applies to comments too.** Document a rule once, at the type or function that owns it, and reference it elsewhere rather than restating it.
 - At a call site, keep only what is local to that site – why *this* caller does what it does – and leave the general rule to the function or class being called.
-- Prefer plain, accurate language over metaphor and jargon. Use verbs that describe the actual operation (e.g. a tensor is sliced, a batch is collated, an event fires).
+- Prefer plain, accurate language over metaphor and informal jargon (e.g. "nuke", "happy path"). Standard technical terms are not jargon. Use verbs that describe the actual operation (e.g. a tensor is sliced, a batch is collated, an event fires).
 - **Name a thing with a noun.** For an operation referred to *as a thing*, use the noun or gerund English already provides, not the bare verb stem: "forward pass" (not "at forward"), "quantization" (not "the quantize"), "encoding" (not "the encode"). Established zero-derived nouns (a build, a call, a step) are exempt.
 - Prefer a simple negation to an absolute or temporal adverb: "does not crop", not "never crops". Use temporal adverbs ("always", "never") only for temporal invariants the code enforces.
 - **Describe current behaviour only.** After a rename or behaviour change, update affected comments in the same edit, leaving no stale names or accounts of past behaviour. Do not narrate what an earlier buggy version did or why a past change occurred in runtime code comments; record historical context in commit messages or development notes instead.
+- Draw diagrams in Markdown documents with Mermaid, not ASCII art.
 
 Where this section is silent, follow the [Google developer documentation style guide](https://developers.google.com/style).
 
