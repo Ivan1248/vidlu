@@ -1261,11 +1261,19 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
                                    early_stopping_splits=("val",), seed=0,
                                    other_training_datasets=("LVD-1689M",))
     monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
-                        lambda exp, predicted_dataset, other_training_datasets: base_model_info)
+                        lambda exp, predicted_dataset, method_name, other_training_datasets:
+                        dc.replace(base_model_info,
+                                   method_name=method_name or base_model_info.method_name))
     monkeypatch.setattr(pipeline, "make_output_datasets",
                         lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
     split_to_path = write_seq_enh_predictions(exp, configuration,
                                               prediction_output_data="val_and_test", dirs=dirs)
+    # `base_method_name` replaces the default base method in the method of the files.
+    named_split_to_path = write_seq_enh_predictions(
+        exp, configuration, prediction_output_data="val_and_test",
+        base_method_name="base_named", output_dir=tmp_path / "named", dirs=dirs)
+    assert ie.read_prediction_header(named_split_to_path["val"]).model.method_name == (
+        f"base_named+{get_seq_enh_configuration_id(configuration, None)}")
 
     assert split_to_path["val"].parent == tmp_path / "base_experiment" / "seq_enh_0_1_0.500"
     predictions = ie.read_predictions(split_to_path["val"])

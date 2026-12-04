@@ -888,7 +888,7 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
                               prediction_output_data: str, output_data: str | None = None,
                               splits: T.Sequence[str] = ("val", "test"), output_cache_root=None,
                               feat_dtype: str = "float16", output_dir=None,
-                              batch_size: int = 512,
+                              batch_size: int = 512, base_method_name: str | None = None,
                               other_training_datasets: T.Collection[str] | None = None,
                               dirs=None) -> dict[str, Path]:
     """Writes `irap_evaluation` prediction files of the trained sequential enhancement of a base
@@ -914,6 +914,9 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         splits: The splits to write files for.
         output_dir: Defaults to `get_seq_enh_output_dir` of the base checkpoint.
         batch_size: Number of examples per LSTM forward pass.
+        base_method_name: The method name of the base model, which the method name of the files
+            extends (see `prediction_files.make_model_info_from_experiment`), e.g. one name for
+            base runs that differ only in `--params`.
         other_training_datasets: Those of the base model (see
             `prediction_files.make_model_info_from_experiment`). The LSTMs add none.
 
@@ -984,7 +987,8 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
     model_info = make_seq_enh_model_info(
         make_model_info_from_experiment(
             exp, get_predicted_dataset(exp.data[split] for split in splits),
-            other_training_datasets=other_training_datasets), configuration_id,
+            method_name=base_method_name, other_training_datasets=other_training_datasets),
+        configuration_id,
         lstm_training_splits=lstm_training_splits,
         lstm_early_stopping_splits=lstm_early_stopping_splits,
         seq_enh_details=to_json_value(dict(
