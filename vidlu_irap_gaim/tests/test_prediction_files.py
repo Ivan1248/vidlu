@@ -11,7 +11,8 @@ from irap_data import ContextWindow
 
 from vidlu.experiments.experiment import get_method_string
 from vidlu_irap_gaim.prediction_files import (make_model_info_from_experiment,
-                                              make_prediction_file_spec, write_predictions)
+                                              make_prediction_file_spec, make_seq_enh_model_info,
+                                              write_predictions)
 
 
 BH = "iRAP-BH"
@@ -34,52 +35,62 @@ def _make_experiment(checkpoint_resumption, checkpoint_val_data_key="val", train
     return SimpleNamespace(data=data, checkpoint_resumption=checkpoint_resumption,
                            checkpoint_val_data_key=checkpoint_val_data_key,
                            training_args=_make_training_args(training_seed, params, pre),
-                           cpman=SimpleNamespace(experiment_dir="experiment"),
+                           cpman=SimpleNamespace(
+                               experiment_dir="experiment",
+                               loaded_checkpoint_name=None if checkpoint_resumption is None
+                               else "2_2_0.611"),
                            checkpoint_pre=checkpoint_pre)
 
 
+def _make_model_info(experiment, predicted_dataset, *args, other_training_datasets=(),
+                     **kwargs):
+    return make_model_info_from_experiment(experiment, predicted_dataset, *args,
+                                           other_training_datasets=other_training_datasets,
+                                           **kwargs)
+
+
 def test_the_ranking_split_of_the_best_checkpoint_is_an_early_stopping_split():
-    model_info = make_model_info_from_experiment(_make_experiment("best"), BH, "m")
+    model_info = _make_model_info(_make_experiment("best"), BH, "m")
     assert model_info.training_splits == ("train",)
     assert model_info.early_stopping_splits == ("val",)
 
 
 def test_the_last_checkpoint_has_no_early_stopping_split():
-    model_info = make_model_info_from_experiment(_make_experiment("last"), BH, "m")
+    model_info = _make_model_info(_make_experiment("last"), BH, "m")
     assert model_info.training_splits == ("train",)
     assert model_info.early_stopping_splits == ()
 
 
 def test_a_ranking_split_that_is_also_trained_on_is_only_a_training_split():
     experiment = _make_experiment("best", train=_split("val"), val=_split("val"))
-    model_info = make_model_info_from_experiment(experiment, BH, "m")
+    model_info = _make_model_info(experiment, BH, "m")
     assert model_info.training_splits == ("val",)
     assert model_info.early_stopping_splits == ()
 
 
 def test_the_best_checkpoint_needs_a_ranking_entry():
     with pytest.raises(ValueError):
-        make_model_info_from_experiment(_make_experiment("best", checkpoint_val_data_key=None),
+        _make_model_info(_make_experiment("best", checkpoint_val_data_key=None),
                                         BH, "m")
 
 
 def test_the_splits_of_another_dataset_are_not_training_splits():
     experiment = _make_experiment("best", train=_split("train"), val=_split("val"),
                                   test=_split("test", VIETNAM))
-    model_info = make_model_info_from_experiment(experiment, VIETNAM, "m",
+    model_info = _make_model_info(experiment, VIETNAM, "m",
                                                  other_training_datasets=["LVD-1689M", BH])
     assert (model_info.training_splits, model_info.early_stopping_splits) == ((), ())
     assert model_info.other_training_datasets == ("LVD-1689M", BH)
     # The given datasets must include those that the checkpoint was trained on.
     with pytest.raises(ValueError, match=r"lack \['iRAP-BH'\]"):
-        make_model_info_from_experiment(experiment, VIETNAM, "m",
+        _make_model_info(experiment, VIETNAM, "m",
                                         other_training_datasets=["LVD-1689M"])
 
 
 def test_the_splits_of_another_build_are_training_splits():
     experiment = _make_experiment("best", train=_split("train", OLD_VIETNAM),
                                   val=_split("val", OLD_VIETNAM), test=_split("test", VIETNAM))
-    model_info = make_model_info_from_experiment(experiment, VIETNAM, "m",
+    model_info = _make_model_info(experiment, VIETNAM, "m",
                                                  other_training_datasets=[OLD_VIETNAM])
     assert (model_info.training_splits, model_info.early_stopping_splits) == (("train",),
                                                                                ("val",))
@@ -88,19 +99,19 @@ def test_the_splits_of_another_build_are_training_splits():
 
 def test_loaded_parameters_without_a_checkpoint_have_unknown_training_splits():
     experiment = _make_experiment(None, params="id:p.pth")
-    assert make_model_info_from_experiment(experiment, BH, "m").training_splits is None
-    assert make_model_info_from_experiment(_make_experiment(None), BH, "m").training_splits == ()
+    assert _make_model_info(experiment, BH, "m").training_splits is None
+    assert _make_model_info(_make_experiment(None), BH, "m").training_splits == ()
 
 
 @pytest.mark.parametrize("checkpoint_resumption,suffix",
                          [("best", "_best"), ("last", ""), (None, "_init")])
 def test_the_default_method_name_names_the_checkpoint(checkpoint_resumption, suffix):
-    model_info = make_model_info_from_experiment(_make_experiment(checkpoint_resumption), BH)
+    model_info = _make_model_info(_make_experiment(checkpoint_resumption), BH)
     assert model_info.method_name == get_method_string(_make_training_args()) + suffix
 
 
 def test_the_details_hold_the_training_configuration():
-    details = make_model_info_from_experiment(_make_experiment("last"), BH, "m").details
+    details = _make_model_info(_make_experiment("last"), BH, "m").details
     assert details["training_config"] == dict(data="make_data()", input_adapter="id",
                                               model="Model", trainer="trainer", params="",
                                               experiment_suffix="a")
@@ -108,24 +119,58 @@ def test_the_details_hold_the_training_configuration():
 
 def test_the_details_hold_the_pre_of_the_model_and_of_the_checkpoint_training_run():
     experiment = _make_experiment("last", pre="f = g", checkpoint_pre="")
-    details = make_model_info_from_experiment(experiment, BH, "m").details
+    details = _make_model_info(experiment, BH, "m").details
     assert (details["pre"], details["checkpoint_pre"]) == ("f = g", "")
 
 
 def test_the_initial_parameters_have_no_checkpoint_pre():
-    details = make_model_info_from_experiment(_make_experiment(None, pre="f = g"), BH, "m").details
+    details = _make_model_info(_make_experiment(None, pre="f = g"), BH, "m").details
     assert details["pre"] == "f = g" and "checkpoint_pre" not in details
+
+
+def test_the_details_hold_the_name_of_the_loaded_checkpoint():
+    assert _make_model_info(_make_experiment("best"), BH, "m").details["checkpoint_name"] \
+        == "2_2_0.611"
+    assert "checkpoint_name" not in _make_model_info(_make_experiment(None), BH, "m").details
+
+
+def test_the_other_training_datasets_must_be_given():
+    with pytest.raises(TypeError, match="other_training_datasets"):
+        make_model_info_from_experiment(_make_experiment("best"), BH, "m")
 
 
 def test_the_seed_defaults_to_the_training_seed():
     experiment = _make_experiment("last", training_seed=3)
-    assert make_model_info_from_experiment(experiment, BH, "m").seed == 3
-    assert make_model_info_from_experiment(experiment, BH, "m", seed=4).seed == 4
+    assert _make_model_info(experiment, BH, "m").seed == 3
+    assert _make_model_info(experiment, BH, "m", seed=4).seed == 4
 
 
 def test_the_initial_parameters_have_no_training_seed():
     experiment = _make_experiment(None, training_seed=3)
-    assert make_model_info_from_experiment(experiment, BH, "m").seed is None
+    assert _make_model_info(experiment, BH, "m").seed is None
+
+
+def test_sequential_enhancement_is_named_by_the_base_method_or_the_given_name():
+    base_model_info = ie.ModelInfo("base", training_splits=("train",), early_stopping_splits=(),
+                                   seed=2, other_training_datasets=("LVD-1689M",),
+                                   details={"checkpoint": "c"})
+
+    def make_model_info(**kwargs):
+        return make_seq_enh_model_info(
+            base_model_info, "kacan_paper_0123abcd_last", lstm_training_splits=("train",),
+            lstm_early_stopping_splits=("val",), seq_enh_details={"output_data": None},
+            **kwargs)
+
+    default = make_model_info()
+    assert default.method_name == "base+kacan_paper_0123abcd_last"
+    named = make_model_info(method_name="ViT-L-DINOv3-supBH-c0,-1,-4-SE(paper)")
+    assert named.method_name == "ViT-L-DINOv3-supBH-c0,-1,-4-SE(paper)"
+    for model_info in (default, named):
+        assert model_info.details == {"checkpoint": "c", "seq_enh": {
+            "configuration_id": "kacan_paper_0123abcd_last", "output_data": None}}
+        assert (model_info.training_splits, model_info.early_stopping_splits) == (
+            ("train",), ("val",))
+        assert (model_info.seed, model_info.other_training_datasets) == (2, ("LVD-1689M",))
 
 
 def _make_dataset_info(metadata_dir, context_window):

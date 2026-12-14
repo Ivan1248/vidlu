@@ -154,12 +154,12 @@ def run_zero_shot_eval(experiment, split_prefix: str = "test", *,
 def run_full_eval(experiment, split_prefix: str = "test", *,
                   output_subdir: str = "vlm_full_eval", method_name: str | None = None,
                   seed: int | None = None,
-                  other_training_datasets: Collection[str] | None = None, **kwargs):
+                  other_training_datasets: Collection[str] | None, **kwargs):
     """Runs full generative evaluation on the experiment's (fine-tuned) model.
 
     Called from run.py test, with `-r best` to load the fine-tuned checkpoint::
 
-        python scripts/run.py test ... -r best -m "vidlu_irap_gaim.vlm.finetuning.predictor:run_full_eval(e,attrs_per_session=1)"
+        python scripts/run.py test ... -r best -m "vidlu_irap_gaim.vlm.finetuning.predictor:run_full_eval(e,attrs_per_session=1,other_training_datasets=None)"
 
     The model in the prediction files is described by `make_model_info_from_experiment`.
 
@@ -168,6 +168,7 @@ def run_full_eval(experiment, split_prefix: str = "test", *,
         split_prefix: Prefix for splits to evaluate ("test", "val").
         output_subdir: Subdirectory under the experiment dir for the results.
         method_name, seed, other_training_datasets: See `make_model_info_from_experiment`.
+            `other_training_datasets` is required, e.g. `[]`, or None if unknown.
         **kwargs: Passed to `run_eval` (attrs_per_session, ...).
     """
     # Imported here so that importing the package does not import `vidlu.experiments.experiment`.
@@ -176,8 +177,9 @@ def run_full_eval(experiment, split_prefix: str = "test", *,
 
     predicted_dataset = get_predicted_dataset(
         ds for key, ds in experiment.data.items() if key.startswith(split_prefix))
-    model_info = make_model_info_from_experiment(experiment, predicted_dataset, method_name, seed,
-                                                 other_training_datasets)
+    model_info = make_model_info_from_experiment(
+        experiment, predicted_dataset, method_name, seed,
+        other_training_datasets=other_training_datasets)
     return run_eval(vtu.unwrap_from_data_parallel(experiment.trainer.model), experiment.data,
                     split_prefix, experiment.cpman.experiment_dir / output_subdir, model_info,
                     **kwargs)

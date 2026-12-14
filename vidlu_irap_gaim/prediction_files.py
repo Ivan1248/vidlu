@@ -171,11 +171,13 @@ def is_build_of(dataset_name: str, predicted_dataset: str) -> bool:
 
 def make_model_info_from_experiment(
         experiment: TrainingExperiment, predicted_dataset: str, method_name: str | None = None,
-        seed: int | None = None,
-        other_training_datasets: T.Collection[str] | None = None) -> ie.ModelInfo:
+        seed: int | None = None, *,
+        other_training_datasets: T.Collection[str] | None) -> ie.ModelInfo:
     """Make the `irap_evaluation.ModelInfo` of the experiment's model as constructed, e.g. as
     loaded by `run.py test`. Its details hold:
     - under 'checkpoint', the experiment directory,
+    - under 'checkpoint_name', if a checkpoint was loaded, its name, e.g. '2_2_0.611', whose
+      leading number is the index of its epoch,
     - under 'training_config', the method arguments (see `get_method_args`) with the experiment
       suffix,
     - under 'pre', the `pre` argument that the model was constructed with,
@@ -195,8 +197,9 @@ def make_model_info_from_experiment(
             different methods with differently named prediction files.
         seed: Defaults to the training seed (`run.py -s`) if a checkpoint was loaded, else None.
         other_training_datasets: The other datasets that the model or its initial parameters
-            were trained on, e.g. `("LVD-1689M", "iRAP-BH")`, None if unknown. The experiment
-            does not know those of its initial parameters, e.g. of pretrained weights.
+            were trained on, e.g. `("LVD-1689M", "iRAP-BH")`, None if unknown. Required, since
+            the experiment does not know those of its initial parameters, e.g. of pretrained
+            weights, so that no caller drops them by omission.
 
     Raises:
         ValueError: If `other_training_datasets` lacks a dataset other than `predicted_dataset`
@@ -224,6 +227,7 @@ def make_model_info_from_experiment(
     details = {"checkpoint": str(experiment.cpman.experiment_dir),
                "training_config": training_config, "pre": training_args.pre}
     if experiment.checkpoint_resumption is not None:
+        details["checkpoint_name"] = experiment.cpman.loaded_checkpoint_name
         details["checkpoint_pre"] = experiment.checkpoint_pre
     return ie.ModelInfo(
         method_name=method_name or _get_default_method_name(experiment),
@@ -232,18 +236,23 @@ def make_model_info_from_experiment(
 
 
 def make_seq_enh_model_info(base_model_info: ie.ModelInfo, configuration_id: str, *,
+                            method_name: str | None = None,
                             lstm_training_splits: T.Sequence[str],
                             lstm_early_stopping_splits: T.Sequence[str],
                             seq_enh_details: T.Mapping[str, T.Any]) -> ie.ModelInfo:
     """Makes the `irap_evaluation.ModelInfo` of sequential enhancement on a base model, with the
-    method `<base method>+<configuration_id>`, the seed of the base model, and the splits of both
-    stages combined by `irap_evaluation.make_composite_model_info`.
+    seed of the base model, and the splits of both stages combined by
+    `irap_evaluation.make_composite_model_info`.
 
     Args:
         base_model_info: See `make_model_info_from_experiment`. Its other training datasets are
             kept, since the LSTMs are trained only on the predicted dataset.
         configuration_id: Identifies the sequential enhancement configuration, e.g.
-            `kacan_paper_<hash>`.
+            `kacan_paper_<hash>`. It is added to the details under 'seq_enh', so that a method
+            name without it still identifies the LSTMs.
+        method_name: The method name of the model, e.g.
+            `ViT-L-DINOv3-supBH-supVN-c0,-1,-4-SE(paper)`. None for
+            `<base method>+<configuration_id>`.
         lstm_training_splits, lstm_early_stopping_splits: The splits that the LSTMs were
             trained and selected on.
         seq_enh_details: Added to the details under 'seq_enh'.
@@ -253,9 +262,10 @@ def make_seq_enh_model_info(base_model_info: ie.ModelInfo, configuration_id: str
                                    other_training_datasets=())
     return ie.make_composite_model_info(
         [base_model_info, lstm_model_info],
-        method_name=f"{base_model_info.method_name}+{configuration_id}",
+        method_name=method_name or f"{base_model_info.method_name}+{configuration_id}",
         seed=base_model_info.seed,
-        details={**(base_model_info.details or {}), "seq_enh": dict(seq_enh_details)})
+        details={**(base_model_info.details or {}),
+                 "seq_enh": {"configuration_id": configuration_id, **seq_enh_details}})
 
 
 def get_checkpoint_name_suffix(checkpoint_resumption: T.Literal["best", "last"] | None) -> str:

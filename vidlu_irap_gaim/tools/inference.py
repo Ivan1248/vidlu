@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from irap_data import IGNORE_LABEL_INDEX
 from vidlu.experiments.experiment import TrainingExperiment
 from vidlu.metrics import OutputKind
+from vidlu.utils.func import Required
 from vidlu.utils.misc import RemovableHandle
 from vidlu.utils.collections import NameDict
 
@@ -337,7 +338,7 @@ def run(
     save_predictions: bool = False,
     method_name: str | None = None,
     seed: int | None = None,
-    other_training_datasets: T.Collection[str] | None = None,
+    other_training_datasets: T.Collection[str] | None | type[Required] = Required,
     output_kind: OutputKind | None = None,
 ) -> dict[str, T.Any]:
     """
@@ -367,6 +368,8 @@ def run(
             Needs a split of a known release and logit or probability outputs. The model in it is
             described by `make_model_info_from_experiment`.
         method_name, seed, other_training_datasets: See `make_model_info_from_experiment`.
+            `other_training_datasets` is required with `save_predictions`, e.g.
+            `other_training_datasets=['LVD-1689M']`, or None if unknown.
         output_kind: What the evaluation step outputs. None takes the step's own declaration
             (see `get_output_kind`).
 
@@ -424,10 +427,14 @@ def run(
     output_collector = None
     if save_predictions:
         check_output_kind_storable(output_kind)
+        if other_training_datasets is Required:
+            raise ValueError("Prediction files need other_training_datasets: the datasets that"
+                             " the model or its initial parameters were trained on, e.g."
+                             " ['LVD-1689M'], or None if unknown.")
         prediction_file_spec = make_prediction_file_spec(
             dataset.info, make_model_info_from_experiment(
                 experiment, get_predicted_dataset([dataset]), method_name, seed,
-                other_training_datasets))
+                other_training_datasets=other_training_datasets))
         output_collector = _OutputCollector()
 
     default_out_dir_name = (

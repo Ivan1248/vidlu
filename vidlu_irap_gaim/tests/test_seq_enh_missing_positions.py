@@ -265,14 +265,15 @@ def test_prediction_files_of_sequential_enhancement_with_missing_positions(tmp_p
         assert split_metrics["base"]["n"] == split_metrics["seq_enh"]["n"] == 10
 
     monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
-                        lambda exp, predicted_dataset, method_name, other_training_datasets:
+                        lambda exp, predicted_dataset, other_training_datasets:
                         ie.ModelInfo(
                             "base_best", training_splits=("train",),
                             early_stopping_splits=("val",), seed=0, other_training_datasets=()))
     monkeypatch.setattr(pipeline, "make_output_datasets",
                         lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
     split_to_path = write_seq_enh_predictions(exp, configuration,
-                                              prediction_output_data="val_and_test", dirs=dirs)
+                                              prediction_output_data="val_and_test",
+                                              other_training_datasets=(), dirs=dirs)
     predictions = ie.read_predictions(split_to_path["val"])
     assert predictions.segment_ids == tuple(inputs.segment_ids[40:50])
     # Only the classified segment is required, so the model-compatible set is the full set.

@@ -1299,19 +1299,20 @@ def test_the_attributes_are_those_of_the_data_and_the_last_checkpoints_are_used_
     base_model_info = ie.ModelInfo("base_last", training_splits=("train",),
                                    early_stopping_splits=(), seed=0, other_training_datasets=())
     monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
-                        lambda exp, predicted_dataset, method_name, other_training_datasets:
-                        base_model_info)
+                        lambda exp, predicted_dataset, other_training_datasets: base_model_info)
     monkeypatch.setattr(pipeline, "make_output_datasets",
                         lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
     split_to_path = write_seq_enh_predictions(
         exp, configuration, prediction_output_data="val_and_test", lstm_checkpoint="last",
-        dirs=dirs)
+        other_training_datasets=(), dirs=dirs)
     predictions = ie.read_predictions(split_to_path["val"])
     assert predictions.attributes == CANONICAL_TEST_ATTRS
     model = predictions.header.model
-    assert model.method_name == (f"base_last+{get_seq_enh_configuration_id(configuration, None)}"
-                                 f"{get_lstm_checkpoint_suffix('last')}")
-    assert model.method_name.endswith("_last")
+    configuration_id = (get_seq_enh_configuration_id(configuration, None)
+                        + get_lstm_checkpoint_suffix("last"))
+    assert model.method_name == f"base_last+{configuration_id}"
+    assert model.details["seq_enh"]["configuration_id"] == configuration_id
+    assert configuration_id.endswith("_last")
     assert model.early_stopping_splits == ()
     assert model.details["seq_enh"]["attribute_to_lstm_checkpoint"] == {
         name: summary["attributes"][name]["lstm_last_checkpoint"]
@@ -1379,7 +1380,7 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
     configuration = _make_test_configuration()
     with pytest.raises(RuntimeError, match="Run train_seq_enh"):
         write_seq_enh_predictions(exp, configuration, prediction_output_data="val_and_test",
-                                  dirs=dirs)
+                                  other_training_datasets=(), dirs=dirs)
     summary = train_seq_enh(exp, configuration, dirs=dirs)
 
     # The stub experiment has no training configuration to describe, and the prediction data
@@ -1388,19 +1389,27 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
                                    early_stopping_splits=("val",), seed=0,
                                    other_training_datasets=("LVD-1689M",))
     monkeypatch.setattr(prediction_files, "make_model_info_from_experiment",
-                        lambda exp, predicted_dataset, method_name, other_training_datasets:
-                        dc.replace(base_model_info,
-                                   method_name=method_name or base_model_info.method_name))
+                        lambda exp, predicted_dataset, other_training_datasets: base_model_info)
     monkeypatch.setattr(pipeline, "make_output_datasets",
                         lambda exp, output_data, dirs: {s: exp.data[s] for s in ("val", "test")})
     split_to_path = write_seq_enh_predictions(exp, configuration,
-                                              prediction_output_data="val_and_test", dirs=dirs)
-    # `base_method_name` replaces the default base method in the method of the files.
+                                              prediction_output_data="val_and_test",
+                                              other_training_datasets=("LVD-1689M",), dirs=dirs)
+    # `method_name` names the files in the grammar of the paper, and the details keep the
+    # configuration ID.
+    method_name = "ViT-L-DINOv3-supBH-supVN-c0,-1,-4-SE(paper)"
     named_split_to_path = write_seq_enh_predictions(
-        exp, configuration, prediction_output_data="val_and_test",
-        base_method_name="base_named", output_dir=tmp_path / "named", dirs=dirs)
-    assert ie.read_prediction_header(named_split_to_path["val"]).model.method_name == (
-        f"base_named+{get_seq_enh_configuration_id(configuration, None)}")
+        exp, configuration, prediction_output_data="val_and_test", method_name=method_name,
+        other_training_datasets=("LVD-1689M",), output_dir=tmp_path / "named", dirs=dirs)
+    assert named_split_to_path["val"].name == ie.make_prediction_file_name(method_name, 0, "val")
+    named_model = ie.read_prediction_header(named_split_to_path["val"]).model
+    assert named_model.method_name == method_name
+    assert named_model.details["seq_enh"]["configuration_id"] == (
+        get_seq_enh_configuration_id(configuration, None))
+    # Only the name differs from the default.
+    default_model = ie.read_prediction_header(split_to_path["val"]).model
+    assert dc.replace(named_model, method_name=default_model.method_name,
+                      details=None) == dc.replace(default_model, details=None)
 
     assert split_to_path["val"].parent == tmp_path / "base_experiment" / "seq_enh_0_1_0.500"
     predictions = ie.read_predictions(split_to_path["val"])
@@ -1432,7 +1441,8 @@ def test_prediction_files_of_sequential_enhancement(tmp_path, monkeypatch):
         inputs, tmp_path / "base_experiment",
         context_window=ContextWindow.optional_except_zero((0, -1)))
     split_to_path = write_seq_enh_predictions(padding_exp, configuration,
-                                              prediction_output_data="val_and_test", dirs=dirs)
+                                              prediction_output_data="val_and_test",
+                                              other_training_datasets=(), dirs=dirs)
     header = ie.read_prediction_header(split_to_path["val"])
     assert header.context_offsets == (0, -1, -2, -4)
     assert header.model.details["optional_context_offsets"] == [-5]
