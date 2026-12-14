@@ -39,8 +39,8 @@ class ManualReviewMetrics(AccumulatingMetric):
 
     The targets and predicted distributions of all examples are kept until `compute`, because
     the confidence bins of `irap_evaluation.compute_review_curve` are quantiles of the
-    confidences of all examples. Means over classes are those of the iRAP protocol
-    (`IRAP_IGNORE_MISSING_CLASSES`).
+    confidences of all examples. Means over classes are those of `irap_evaluation`, over the
+    classes of the metric name (`irap_evaluation.ClassSet`).
 
     Args:
         class_count: Number of classes.
@@ -97,8 +97,7 @@ class ManualReviewMetrics(AccumulatingMetric):
         statistics = ie.compute_classification_statistics(
             targets, probs.argmax(1), self.class_count, probs=probs)
         computed = ie.compute_classification_metrics(
-            statistics, self.metrics if metrics is None else metrics,
-            ignore_missing_classes=IRAP_IGNORE_MISSING_CLASSES)
+            statistics, self.metrics if metrics is None else metrics)
         return {name: value.item() for name, value in computed.items()}
 
     def __repr__(self):
@@ -121,9 +120,10 @@ def get_irap_metric_names(min_class_supports: Sequence[int] = IRAP_CLASS_SUPPORT
 
     The attribute averages are scalars: those of the per-attribute metrics (the macro metrics
     and the chance-corrected `MCC`) and of accuracy, for probabilistic outputs the proper
-    scoring rules `aNLL`, `aBrier` and the class-balanced `amNLL`, and per support threshold the
-    restricted `amF1_suppN` (and `amNLL_suppN`) beside the unrestricted ones, so that the two
-    can be compared directly rather than one replacing the other. For probabilistic outputs, the
+    scoring rules `aNLL` and `aBrier`, and per support threshold the restricted `amF1_suppN`
+    beside the unrestricted ones, so that the two can be compared directly rather than one
+    replacing the other. Class means of NLL are left out, as in the iRAP protocol: they reward
+    probabilities fitted to equally frequent classes. For probabilistic outputs, the
     last average is the manual review proportion (`ManualReviewMetrics`). The per-attribute
     metrics are dicts (attribute -> value). `nc_suppN` is the number of classes entering a
     restricted mean, without which it cannot be read.
@@ -132,13 +132,11 @@ def get_irap_metric_names(min_class_supports: Sequence[int] = IRAP_CLASS_SUPPORT
     averaged = ["a" + name for name in _IRAP_ATTRIBUTE_CONFUSION_MATRIX_METRIC_NAMES]
     per_attribute = ["mF1", "A", "n", "MCC"]
     if outputs_are_distributions:
-        averaged += ["aNLL", "aBrier", "amNLL"]
-        per_attribute += ["NLL", "Brier", "mNLL"]
+        averaged += ["aNLL", "aBrier"]
+        per_attribute += ["NLL", "Brier"]
     for n in min_class_supports:
         averaged.append(f"a{IRAP_MAIN_METRIC}{SUPPORT_SUFFIX}{n}")
         per_attribute += [f"{IRAP_MAIN_METRIC}{SUPPORT_SUFFIX}{n}", f"nc{SUPPORT_SUFFIX}{n}"]
-        if outputs_are_distributions:
-            averaged.append(f"amNLL{SUPPORT_SUFFIX}{n}")
     if outputs_are_distributions:
         averaged.append("a" + ie.MANUAL_REVIEW_PROPORTION_METRIC)
         per_attribute.append(ie.MANUAL_REVIEW_PROPORTION_METRIC)

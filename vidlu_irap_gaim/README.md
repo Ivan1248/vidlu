@@ -496,7 +496,7 @@ The `_suppN` names are understood by every `ClassificationMetrics` and `Probabil
 
 **What `_suppN` is and is not.** It is a variance-reduction device, not an imbalance metric: it removes exactly the rare classes that imbalance work cares about, and because it thresholds on evaluation-split support the class set is not the one any other paper reports. Read it as a diagnostic beside `amF1`, never instead of it. The standard imbalance-aware summaries are `amF1` (macro F₁) and `amR` (macro recall = balanced accuracy), both already reported, plus the chance-corrected and probabilistic metrics below. The principled replacement, if `_suppN` is ever retired, is the long-tailed-recognition convention of few/medium/many-shot buckets defined by *training-split* frequency, which keeps the class set fixed across splits; the principled remedy for low support itself is a confidence interval, not exclusion.
 
-### Probability and chance-corrected metrics (NLL, Brier, mNLL, MCC)
+### Probability and chance-corrected metrics (NLL, Brier, MCC)
 
 Confusion-matrix metrics see only the arg-max. `get_irap_metrics` therefore also reports, per attribute and averaged over attributes:
 
@@ -504,11 +504,9 @@ Confusion-matrix metrics see only the arg-max. `get_irap_metrics` therefore also
 |---|---|---|
 | `aNLL` / `NLL` | negative log-likelihood `-log p[target]`, mean over examples; the value the training loss optimizes, dominated by the tail | [0, ∞) |
 | `aBrier` / `Brier` | multi-class Brier score `Σ_k (p_k - 1[k = target])²` (Brier 1950; the sum form, not sklearn's binary one) | [0, 2] |
-| `amNLL` / `mNLL` | class-balanced NLL: per-class mean NLL, averaged over the classes with ground truth; weights every class equally, so a confidently wrong rare class costs as much as a common one | [0, ∞) |
-| `amNLL_suppN` | the same restricted to classes with support ≥ `N`, like `amF1_suppN` | [0, ∞) |
 | `aMCC` / `MCC` | multi-class Matthews correlation coefficient (Gorodkin's R_k): one chance-corrected scalar per attribute, robust to skew | [-1, 1] |
 
-Cohen's kappa is available by name (`akappa`, `kappa`) but not in the default set. `MCC` is **NaN, not 0**, when every ground-truth or every predicted label is one class (`kappa` when both are): sklearn's 0 there is indistinguishable from chance level. A NaN attribute is dropped from the attribute average, which is NaN only if no attribute has a defined value; the same rule makes `get_irap_metrics` report NaN rather than `0.0` when no attribute contributed.
+Class means of NLL (`amNLL`, `mNLL`) are left out, as in the iRAP protocol of irap_evaluation: they reward probabilities fitted to equally frequent classes, which penalizes a model whose probabilities are right for the evaluation set. Cohen's kappa is available by name (`akappa`, `kappa`) but not in the default set. `MCC` is **NaN, not 0**, when every ground-truth or every predicted label is one class (`kappa` when both are): sklearn's 0 there is indistinguishable from chance level. A NaN attribute is dropped from the attribute average, which is NaN only if no attribute has a defined value; the same rule makes `get_irap_metrics` report NaN rather than `0.0` when no attribute contributed.
 
 `NLL`/`Brier` need predicted distributions, and what an eval step puts in `out` differs, so `get_irap_metrics` takes `output_kind`:
 
@@ -516,7 +514,7 @@ Cohen's kappa is available by name (`akappa`, `kappa`) but not in the default se
 |---|---|---|
 | `'logits'` (default) | `SupervisedStep` and every trainer built on it | log-softmax is applied |
 | `'probs'` | `MultiScaleSupervisedStep` (`irap_local_rec_trainer_multiscale`) | the log is taken directly |
-| `'hard'` | VLM text parsing (`vlm_inference`, `agent_classify`, VLM fine-tuning evaluation), `baseline_random` | `NLL`/`Brier`/`mNLL`/`MRP90` are left out, and requesting them raises an error |
+| `'hard'` | VLM text parsing (`vlm_inference`, `agent_classify`, VLM fine-tuning evaluation), `baseline_random` | `NLL`/`Brier`/`MRP90` are left out, and requesting them raises an error |
 
 Metrics come from `--metrics`, not from the trainer, so a mismatch cannot be detected: `'logits'` on probabilities is silently wrong, and `'logits'` on one-hot outputs gives finite nonsense. Zero probability on the true class is reported as an infinite `NLL` rather than clamped away. `NLL` cannot be a `--main_metrics` choice yet because the checkpoint manager maximizes.
 
@@ -1190,7 +1188,7 @@ The names are attributes of `vidlu_irap_gaim` (`irap_gaim` in factory strings), 
 
 | Symbol | Description |
 |--------|-------------|
-| `get_irap_metrics(dataset, class_counts, attrs_to_include, min_class_supports, output_kind)` | Canonical metric factory: one `MultiAttributeClassificationMetrics` requesting `get_irap_metric_names(...)` (`amF1`, `amP`, `amR`, `aA`, `aMCC`, plus `amF1_suppN` / `mF1_suppN` / `nc_suppN` per threshold; with `output_kind` `'logits'`/`'probs'` also `aNLL`, `aBrier`, `amNLL`, `amNLL_suppN`, `aMRP90`) |
+| `get_irap_metrics(dataset, class_counts, attrs_to_include, min_class_supports, output_kind)` | Canonical metric factory: one `MultiAttributeClassificationMetrics` requesting `get_irap_metric_names(...)` (`amF1`, `amP`, `amR`, `aA`, `aMCC`, plus `amF1_suppN` / `mF1_suppN` / `nc_suppN` per threshold; with `output_kind` `'logits'`/`'probs'` also `aNLL`, `aBrier`, `aMRP90`) |
 | `get_irap_metric_names(min_class_supports, output_kind)` | The requested metric names: attribute averages (scalars), then the per-attribute metrics (`mF1`, `n`, ...), whose values are dicts. `vidlu.experiments.experiment.report_metrics` decides by value type what appears on the console line (Mappings are left to the tracker and `MultiAttributeScorePrinter`), so the metrics carry no reporting information. |
 | `ManualReviewMetrics(class_count, output_kind, ...)`, `MANUAL_REVIEW_METRIC_KIND` | The manual review proportion (`MRP90`) of one attribute, computed by `irap_evaluation`, and the `DistributionMetricKind` through which `get_irap_metrics` adds it to `MultiAttributeClassificationMetrics` |
 | `get_irap_attribute_metrics(class_count, output_kind)`, `get_irap_attribute_metric_names(output_kind)`, `compute_irap_attribute_metrics(targets, outputs, class_count, output_kind)` | The same protocol for one attribute: the metric objects (`mF1`, `mP`, `mR`, `MCC`, `A`, `n`, and `MRP90` for predicted distributions), the names whose averages over attributes `get_irap_metrics` reports, and the values for given outputs. No `_suppN` or scoring-rule variants |
