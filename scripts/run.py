@@ -18,6 +18,7 @@ import torch.distributed as dist
 
 import vidlu.experiments.experiment as ve
 import vidlu.torch_utils as vtu
+import vidlu.utils.distributed as vud
 from vidlu import factories
 from vidlu.data import clean_up_dataset_cache
 from vidlu.experiments.experiment import (
@@ -33,6 +34,7 @@ from vidlu.training.checkpoint_manager import find_checkpoint_dir
 from vidlu.utils import debug
 from vidlu.utils.func import Empty, call_with_assignable_args
 from vidlu.utils.misc import indent_print, query_user
+from vidlu.utils.rng import seed_global_rngs
 
 
 def log_run(status, result=None):
@@ -124,7 +126,10 @@ def set_up_dry_run(exp):
 def train(args):
     try:
         if args.distributed:
-            dist.init_process_group(os.environ.get("VIDLU_DIST_INIT", 'gloo'))
+            dist.init_process_group(os.environ.get("VIDLU_DIST_INIT", 'nccl'))
+            # The current device is that of collective operations and of kernels that run on it
+            # (e.g. Triton), so each process uses its own.
+            torch.cuda.set_device(vud.get_local_device())
 
         if args.resume == "restart" \
                 and not query_user("Are you sure you want to restart the experiment?",
@@ -152,6 +157,12 @@ def train_experiment(args, exp: TrainingExperiment):
     (print if is_resuming else exp.logger.log)(
         "Resume command:\n\x1b[0;30;42m" + get_experiment_command(args) + "\x1b[0m")
     (print if is_resuming else exp.logger.log)(f"RNG seed: {get_rng_seed(args.seed)}")
+
+    if vud.distributed_is_enabled():
+        # Every process has the same global RNG state, which the experiment and the loaded
+        # checkpoint need, e.g. for `Trainer.train_rng`. From here on, the processes need
+        # different random streams, e.g. for dropout and data augmentation in the main process.
+        seed_global_rngs([torch.randint(2 ** 63 - 1, ()).item(), vud.get_global_rank()])
 
     with get_profiler() if args.profile else ctx.suppress() as prof:
         if not args.no_init_eval:

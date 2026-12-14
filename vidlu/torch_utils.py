@@ -72,6 +72,33 @@ def switch_training(module, value):
     return vuc.switch_attribute(module.modules(), 'training', value)
 
 
+def unwrap_from_data_parallel(model: nn.Module) -> nn.Module:
+    """Return the module that `DistributedDataParallel` or `DataParallel` wraps, or `model` if it
+    is not wrapped.
+
+    A wrapper makes the forward pass of the wrapped module distributed, but doesn't expose its
+    other methods, and its state dict has the prefix "module.". So call other methods, and save or
+    load the state, on the result.
+    """
+    while isinstance(model, (nn.parallel.DistributedDataParallel, nn.DataParallel)):
+        model = model.module
+    return model
+
+
+def gradient_sync(model: nn.Module, enabled: bool) -> contextlib.AbstractContextManager:
+    """Return a context in which the backward pass of a `DistributedDataParallel` model averages
+    the gradients over the processes only if `enabled`.
+
+    For gradient accumulation, the forward and backward passes of every accumulation step except
+    the last before an optimizer step should run with `enabled=False`. The gradients are then
+    accumulated locally and averaged once. A model that isn't `DistributedDataParallel` has no
+    gradients to average, so the context does nothing for it.
+    """
+    if enabled or not isinstance(model, nn.parallel.DistributedDataParallel):
+        return contextlib.nullcontext()
+    return model.no_sync()
+
+
 @contextlib.contextmanager
 def norm_stats_tracking_off(module):
     modules = [m for m in module.modules() if 'Norm' in type(m).__name__ and hasattr(m, 'momentum')]

@@ -1,19 +1,21 @@
+import inspect
 import typing as T
 from functools import partial
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.utils.data as tud
 from torch.utils.data import DistributedSampler, RandomSampler, SequentialSampler, Dataset, Sampler
 
 from vidlu.data import DataLoader, ZipDataLoader, CombinedDataLoader
-from vidlu.data.data_loader import worker_init_fn
 from vidlu.data.collation import default_collate
 from vidlu.data.record import Record
 import vidlu.data.utils.samplers as samplers
 import vidlu.utils.distributed as vud
 from vidlu.utils.misc import broadcast
 from vidlu.utils.func import params
+from vidlu.utils.rng import seed_global_rngs
 
 
 # Annotation types
@@ -56,9 +58,6 @@ def combined_data_loader(*datasets, data_loader_f=tud.DataLoader, collate_fn=Non
     if not kwargs.get('drop_last', False):
         raise ValueError("combined_data_loader requires drop_last=True to keep "
                          "per-source batch proportions constant.")
-    # setdefault, not a partial binding, so a caller-provided (e.g. deterministic)
-    # worker_init_fn is not clobbered nor duplicated.
-    kwargs.setdefault('worker_init_fn', worker_init_fn)
     inner_f = partial(data_loader_f, collate_fn=list)
     data_loaders = make_data_loaders(inner_f, datasets, kwargs)
     return CombinedDataLoader(*data_loaders, collate_fn=collate_fn or default_collate,
@@ -194,75 +193,138 @@ def get_samplers(data_loader, filter_=is_sampler):
 
 
 class _DistributedDataLoaderWrapper:
-    def __init__(self, data_loader: DataLoader) -> None:
-        """A wrapper for `torch.utils.data.DataLoader` that automatically calls `set_epoch` for
-        changing the ordering in different epochs of distributed training.
+    def __init__(self, data_loader, order_generator: torch.Generator) -> None:
+        """A wrapper of a data loader with `DistributedSampler`s that sets the epoch of each
+        sampler before each pass.
 
-        Calling `set_epoch` before creating the iterator is necessary for the ordering to change
-        between epochs. More here:
-        https://pytorch.org/docs/stable/data.html#torch.utils.data.distributed.DistributedSampler
+        A `DistributedSampler` orders the data with a permutation seeded with its seed plus its
+        epoch. The epochs are drawn from `order_generator`, one per sampler, so that the order
+        differs between passes and between the samplers of a composite data loader, and continues
+        from the state of `order_generator`, e.g. when training is resumed from a checkpoint.
 
         Args:
-            data_loader: The wrapped DataLoader.
+            data_loader: The data loader, or a composite data loader, with `DistributedSampler`s.
+            order_generator: The generator of the epochs. It must have the same state in all
+                processes, so that their parts of the data are disjoint.
         """
         self.__dict__.update(data_loader.__dict__)
         self.data_loader = data_loader
-        self._pass_index = 0
+        self.order_generator = order_generator
 
     def __len__(self):
         return len(self.data_loader)
 
     def __iter__(self):
-        for sampler in get_samplers(self.data_loader):
-            if hasattr(sampler, "set_epoch"):
-                sampler.set_epoch(self._pass_index)
-        self._pass_index += 1
+        samplers = [s for s in get_samplers(self.data_loader) if isinstance(s, DistributedSampler)]
+        # `DistributedSampler` seeds with seed + epoch, and the seeds are 0 (see
+        # `_get_distributed_sampler`), so the epochs are below the limit of `manual_seed`.
+        epochs = torch.randint(2 ** 62, (len(samplers),), generator=self.order_generator).tolist()
+        epochs_of_processes = [None] * dist.get_world_size()
+        dist.all_gather_object(epochs_of_processes, epochs)
+        if any(e != epochs for e in epochs_of_processes):
+            raise RuntimeError(
+                "The order generator has different states in different processes, so their parts"
+                f" of the data would overlap. Sampler epochs of the processes: {epochs_of_processes}.")
+        for sampler, epoch in zip(samplers, epochs):
+            sampler.set_epoch(epoch)
         return iter(self.data_loader)
 
 
-def _get_distributed_sampler(data_loader: DataLoader, **kwargs) -> DistributedSampler:
-    kwargs = {
-        **dict(shuffle=isinstance(data_loader.sampler, RandomSampler), seed=torch.initial_seed()),
-        **kwargs}
+def _get_distributed_sampler(data_loader: tud.DataLoader) -> DistributedSampler:
+    sampler = data_loader.sampler
+    if not isinstance(sampler, (RandomSampler, SequentialSampler)):
+        raise NotImplementedError(
+            f"Distributed training supports data loaders that sample in random or sequential"
+            f" order, not with {type(sampler).__name__}.")
+    if isinstance(sampler, RandomSampler) and (sampler.replacement
+                                               or sampler._num_samples is not None):
+        raise NotImplementedError(
+            "Distributed training supports a RandomSampler that samples each example once per"
+            f" pass, not with {sampler.replacement=} and {sampler._num_samples=}.")
+    return DistributedSampler(data_loader.dataset, shuffle=isinstance(sampler, RandomSampler),
+                              seed=0)
 
-    if isinstance(data_loader.sampler, (RandomSampler, SequentialSampler)):
-        return DistributedSampler(data_loader.dataset, **kwargs)
-    from lightning.fabric.utilities.distributed import DistributedSamplerWrapper
-    return DistributedSamplerWrapper(data_loader.sampler, **kwargs)
+
+# The arguments of `torch.utils.data.DataLoader` that `_with_sampler` copies from the attributes of
+# the same names, and those that it does not copy: the sampler replaces `shuffle` and
+# `batch_sampler`.
+_COPIED_DATA_LOADER_ARGUMENTS = (
+    "dataset", "batch_size", "num_workers", "collate_fn", "pin_memory", "drop_last", "timeout",
+    "multiprocessing_context", "generator", "prefetch_factor", "persistent_workers",
+    "pin_memory_device", "in_order")
+_REPLACED_DATA_LOADER_ARGUMENTS = (
+    "self", "shuffle", "sampler", "batch_sampler", "worker_init_fn")
 
 
-def make_data_loader_distributed(data_loader, keep_worker_init_fn=False,
-                                 **distributed_sampler_kwargs):
-    # https://github.com/Lightning-AI/lightning/blob/deb70464967f4a996714874ebf44861c3481e0ff/src/lightning/fabric/fabric.py#L310
-    """Set up a data_loader for distributed training with different samplers and RNG initializations.
+def _with_sampler(data_loader: tud.DataLoader, sampler: Sampler,
+                  worker_init_fn: T.Callable | None) -> tud.DataLoader:
+    """Create a data loader with the arguments of `data_loader`, but with `sampler` and
+    `worker_init_fn`.
 
-    Based on lightning.Fabric._setup_dataloader.
+    A `DataLoader` doesn't allow its sampler to be replaced, so it is created anew, as a
+    `torch.utils.data.DataLoader`. That is equivalent for subclasses that only change the defaults
+    of the arguments, e.g. `vidlu.data.DataLoader`, as their values are taken from `data_loader`.
+
+    Raises:
+        TypeError: If `data_loader` overrides how it iterates, e.g. `SingleDataLoader`, or has a
+            batch sampler of its own, so that it cannot be created anew from its arguments. Also if
+            `torch.utils.data.DataLoader` has an argument that is neither copied nor replaced,
+            e.g. one that a later version of PyTorch adds.
+    """
+    if type(data_loader).__iter__ is not tud.DataLoader.__iter__ \
+            or data_loader.batch_size is None:
+        raise TypeError(f"{type(data_loader).__name__} cannot be made distributed: it overrides"
+                        f" iteration or has a batch sampler of its own.")
+    if unknown := (set(inspect.signature(tud.DataLoader.__init__).parameters)
+                   - {*_COPIED_DATA_LOADER_ARGUMENTS, *_REPLACED_DATA_LOADER_ARGUMENTS}):
+        raise TypeError(f"DataLoader arguments {sorted(unknown)} would not be copied to the"
+                        " distributed data loader.")
+    return tud.DataLoader(
+        **{name: getattr(data_loader, name) for name in _COPIED_DATA_LOADER_ARGUMENTS},
+        sampler=sampler, worker_init_fn=worker_init_fn)
+
+
+def _seed_worker_of_process(worker_id: int, rank: int):
+    """Seed the random number generators of a data loader worker so that they differ between
+    the workers of a process and between processes.
+
+    PyTorch seeds `random`, `torch` and NumPy in each worker from the data loader's base seed and
+    the worker index, and `torch.initial_seed()` is their sum. The base seed can be the same in
+    all processes, so this function reseeds them with the rank mixed in.
+    """
+    seed_global_rngs([torch.initial_seed(), rank])
+
+
+def make_data_loader_distributed(data_loader, order_generator: torch.Generator):
+    """Set up a data loader for distributed training: each process gets its own part of the
+    data, and the workers of different processes get different random seeds.
+
+    Based on `lightning.Fabric._setup_dataloader`, without depending on Lightning.
 
     Args:
-        data_loader: The data_loader to process.
+        data_loader: The data loader, or a composite data loader (e.g. `ZipDataLoader`), whose
+            component data loaders are made distributed. They get a `worker_init_fn` that seeds
+            each worker differently in each process.
+        order_generator: The generator that the order of the data is drawn from before each
+            pass. It must have the same state in all processes (see
+            `_DistributedDataLoaderWrapper`).
 
     Returns:
-        The wrapped data_loader.
+        The data loader in a wrapper that sets the epochs of the samplers before each pass.
+
+    Raises:
+        ValueError: If a component data loader has a `worker_init_fn`, which would be replaced.
     """
+    rank = vud.get_global_rank()
 
     def update(dl):
         if not hasattr(dl, 'sampler'):
             return dl
-
-        # re-instantiates the data_loader with the updated sampler
-        from lightning.fabric.utilities.data import _update_dataloader
-        sampler = _get_distributed_sampler(dl, **distributed_sampler_kwargs)
-        dl = _update_dataloader(dl, sampler)
-
-        if not keep_worker_init_fn:
-            # adds worker_init_fn for correct seeding in worker processes
-            # TODO: Update vidlu.data.data_loader.worker_init_fn?
-            if hasattr(dl, "worker_init_fn"):
-                from lightning.fabric.utilities.seed import pl_worker_init_function
-                dl.worker_init_fn = partial(pl_worker_init_function,
-                                            rank=vud.get_global_rank())
-
-        return dl
+        if dl.worker_init_fn is not None:
+            raise ValueError(f"The data loader has a worker_init_fn ({dl.worker_init_fn}), which"
+                             " would be replaced in distributed training.")
+        return _with_sampler(dl, _get_distributed_sampler(dl),
+                             partial(_seed_worker_of_process, rank=rank))
 
     data_loader = update_components(data_loader, update)
-    return _DistributedDataLoaderWrapper(data_loader)
+    return _DistributedDataLoaderWrapper(data_loader, order_generator)

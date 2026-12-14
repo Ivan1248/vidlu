@@ -6,11 +6,9 @@ from dataclasses import dataclass, InitVar
 import logging
 from warnings import warn
 import os
-import random
 
 import torch
 from torch import nn
-import numpy as np
 
 import vidlu.utils.distributed as vud
 from vidlu.data import DataLoader, Dataset
@@ -202,21 +200,6 @@ NUM_WORKERS = int(os.environ.get("VIDLU_NUM_WORKERS",
 print(f"{NUM_WORKERS=}")
 
 
-def deterministic_data_loader_args(distributed):
-    if distributed:
-        raise NotImplementedError(
-            "Deterministic DataLoader arguments not available for distributed training")
-
-    def worker_init_fn(worker_id):
-        seed = torch.initial_seed() % 2 ** 32
-        np.random.seed(seed)
-        random.seed(seed)
-
-    g = torch.Generator()
-    g.manual_seed(0)
-    return dict(worker_init_fn=worker_init_fn, generator=g)
-
-
 @dataclass
 class Evaluator:
     model: nn.Module = Required
@@ -304,23 +287,25 @@ class Evaluator:
         return output
 
     def get_data_loader(self, *datasets, batch_size, **kwargs):
-        """Creates a dataloader based on a data loader factory, batch size, and other potential
-        arguments.
+        """Create a data loader of all of the data with the data loader factory, the batch size,
+        and other arguments of the factory.
 
-        If distributed training is required, the samplers in the data loader are modified and batch
-        size is divided by the number of processes.
+        In distributed training, every process gets all of the data (see
+        `Trainer.get_training_data_loader` for a data loader that splits it).
         """
-        # Caller-provided args take precedence over deterministic defaults
-        dl_kwargs = ({**deterministic_data_loader_args(self.distributed), **kwargs}
-                     if self.deterministic else dict(kwargs))
-        worker_batch_size = (divide_batch_size_over_processes(batch_size) if self.distributed else
-                             batch_size)
-        data_loader = self.data_loader_f(*datasets, batch_size=worker_batch_size, **dl_kwargs)
-        if self.distributed:
-            data_loader = vdu.make_data_loader_distributed(data_loader)
-        return data_loader
+        if self.deterministic:
+            # The base seeds of the workers come from the generator. A caller-provided generator,
+            # e.g. `train_rng` for training, takes precedence.
+            kwargs.setdefault("generator", torch.Generator().manual_seed(0))
+        return self.data_loader_f(*datasets, batch_size=batch_size, **kwargs)
 
     def eval(self, *datasets, batch_size=None, split_name=None, **kwargs):
+        """Evaluate the model on the datasets.
+
+        In distributed training, every process evaluates all of the data, so that the metrics are
+        those of the whole data in every process: the metrics are not reduced over processes.
+        Evaluation then takes as long as without distributed training.
+        """
         data_loader = self.get_data_loader(
             *datasets, drop_last=False, batch_size=batch_size or self.batch_size, shuffle=False)
         return self.evaluation.run(data_loader, split_name=split_name, **kwargs)
@@ -445,6 +430,11 @@ class Trainer(Evaluator):
         return result
 
     def get_training_data_loader(self, *datasets, disable_jittering=False, **kwargs):
+        """Create the data loader of the training data, with `train_rng` as its generator.
+
+        In distributed training, each process gets its own part of the data, with the batch size
+        divided by the number of processes.
+        """
         if len(datasets) == 0:
             datasets = tuple(get_training_data(self.data).values())
             if len(datasets) == 0:
@@ -454,8 +444,13 @@ class Trainer(Evaluator):
             datasets_jitt = [ds.map(jitter) for jitter, ds in zip(jitters, datasets)]
         else:
             datasets_jitt = datasets
-        return self.get_data_loader(*datasets_jitt, drop_last=True, batch_size=self.batch_size,
-                                    generator=self.train_rng, **kwargs)
+        batch_size = (divide_batch_size_over_processes(self.batch_size) if self.distributed else
+                      self.batch_size)
+        data_loader = self.get_data_loader(*datasets_jitt, drop_last=True, batch_size=batch_size,
+                                           generator=self.train_rng, **kwargs)
+        if self.distributed:
+            data_loader = vdu.make_data_loader_distributed(data_loader, self.train_rng)
+        return data_loader
 
     def train(self, *datasets, restart=False):
         data_loader = self.get_training_data_loader(*datasets)
@@ -472,14 +467,21 @@ class Trainer(Evaluator):
                             batch_size=self.eval_batch_size if batch_size is None else batch_size,
                             **kwargs)
 
+    def _get_state_dict_attr(self, name):
+        """Return the object whose state is saved under `name`. A module is unwrapped from a
+        data-parallel wrapper, so that a checkpoint of distributed training has the same keys as
+        one of training on one device, and each loads into the model of the other."""
+        attr = getattr(self, name)
+        return vtu.unwrap_from_data_parallel(attr) if isinstance(attr, torch.nn.Module) else attr
+
     def state_dict(self):
         return dict(**{k: attr.state_dict() for k in type(self).state_dict_attrs
-                       if (hasattr(attr := getattr(self, k), "state_dict"))},
+                       if (hasattr(attr := self._get_state_dict_attr(k), "state_dict"))},
                     extensions={f"{type(e)}": e.state_dict() for e in self.extensions})
 
     def load_state_dict(self, state_dict):
         for k in self.state_dict_attrs:
-            if hasattr(attr := getattr(self, k), "state_dict"):
+            if hasattr(attr := self._get_state_dict_attr(k), "state_dict"):
                 if k not in state_dict:  # TODO: remove check
                     warn(f"'{k}' missing from the checkpoint state.")
                     continue

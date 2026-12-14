@@ -9,16 +9,13 @@ from typeguard import typechecked
 from .collation import default_collate
 
 
-def worker_init_fn(worker_id):
-    # https://github.com/pytorch/pytorch/issues/5059#issuecomment-404232359
-    np.random.seed(np.random.get_state()[1][0] + worker_id)
-
-
 # TODO: rename to DafaultDataLoader and leave DataLoader with collate_fn=None?
 class DataLoader(tud.DataLoader):
-    """DataLoader class with support for `Record`-typed examples."""
-    __init__ = partialmethod(tud.DataLoader.__init__, collate_fn=default_collate, drop_last=True,
-                             worker_init_fn=worker_init_fn)
+    """DataLoader class with support for `Record`-typed examples.
+
+    It has no `worker_init_fn`: PyTorch seeds `random`, `torch` and NumPy in each worker.
+    """
+    __init__ = partialmethod(tud.DataLoader.__init__, collate_fn=default_collate, drop_last=True)
 
 
 class SingleDataLoader(tud.DataLoader):

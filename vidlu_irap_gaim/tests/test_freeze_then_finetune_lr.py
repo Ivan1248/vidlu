@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from torch.optim.lr_scheduler import MultiplicativeLR
 
+import vidlu.utils.distributed as vud
 from vidlu_irap_gaim.training.extensions import FreezeThenFinetune, phase_lr_decay_factor
 
 
@@ -83,6 +84,17 @@ def test_extension_installs_adaptive_schedulers(epoch_count, frozen_factor, fine
     assert _current_lr(trainer) == pytest.approx(1e-5)
     trainer.lr_scheduler.step()
     assert _current_lr(trainer) == pytest.approx(1e-5 * finetune_factor)
+
+
+def _check_that_the_extension_rejects_distributed_training():
+    trainer = _FakeTrainer(epoch_count=10)
+    trainer.model = nn.parallel.DistributedDataParallel(trainer.model)
+    with pytest.raises(NotImplementedError, match="distributed"):
+        FreezeThenFinetune(num_frozen_epochs=2).initialize(trainer)
+
+
+def test_extension_rejects_distributed_training():
+    vud.run_in_local_processes(_check_that_the_extension_rejects_distributed_training, 2)
 
 
 def test_extension_rejects_epoch_count_without_finetune_epochs():

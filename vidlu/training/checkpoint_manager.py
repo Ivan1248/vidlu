@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch
 
+import vidlu.utils.distributed as vud
 from vidlu.utils.func import params
 from vidlu.utils.path import create_file_atomic
 from vidlu.utils.storage import JsonLoadSave, TextLoadSave, TorchLoadSave
@@ -201,6 +202,9 @@ class CheckpointManager:
         name_suffix_func (Callable[[Mapping], str], optional): A function that receives the second
             argument of the `save` method and returns a suffix that is appended to the name of the
             checkpoint directory `lambda s: ""`.
+        writes_files (bool, optional): Whether this instance writes and deletes checkpoint files.
+            In distributed training, every process has an instance that keeps the same list of
+            checkpoints, and only the instance of the main process writes. Default: True.
         resume (bool, optional):
             If True, `load_last` needs to be called in order to restore the last checkpoint and
             continue. If `load_last` is not called before saving/updating, an exception is raised.
@@ -258,6 +262,7 @@ class CheckpointManager:
         perf_func: T.Callable[[T.Mapping], float] = lambda s: smallest,
         log_func: T.Callable[[T.Mapping], str] = lambda s: "",
         name_suffix_func=lambda s: "",
+        writes_files: bool = True,
     ):
         self._logger = logging.getLogger(f"{__name__}.{type(self).__name__}")
         self._logger.addHandler(logging.NullHandler())
@@ -268,6 +273,7 @@ class CheckpointManager:
         self.n_recent_kept, self.n_best_kept = n_recent_kept, n_best_kept
         self.separately_saved_state_parts = separately_saved_state_parts
         self.perf_func, self.log_func, self.name_suffix_func = perf_func, log_func, name_suffix_func
+        self.writes_files = writes_files
 
         self.last_index = -1
         self.loaded_checkpoint_name: str | None = None  # the checkpoint loaded last, if any
@@ -296,6 +302,8 @@ class CheckpointManager:
         return len(self.saved)
 
     def restart(self):
+        # So that no process is still reading the checkpoints in `sync` while they are deleted.
+        vud.synchronize()
         self.remove_old_checkpoints(0, 0)  # does not remove checkpoints when called from __init__
         self.last_index = -1
         self.loaded_checkpoint_name = None
@@ -326,13 +334,16 @@ class CheckpointManager:
                         perf=self.perf_func(summary), log=self.log_func(summary))
         name_suffix = "" if (suff := self.name_suffix_func(summary)) == "" else f"_{suff}"
         name = f"{self.last_index}{name_suffix}"
-        path = self.experiment_dir / name
-        path.mkdir(parents=True, exist_ok=True)
-        self._logger.info(f"Saving checkpoint {name} in {self.experiment_dir}.")
-        cp.save(path)
+        if self.writes_files:
+            path = self.experiment_dir / name
+            path.mkdir(parents=True, exist_ok=True)
+            self._logger.info(f"Saving checkpoint {name} in {self.experiment_dir}.")
+            cp.save(path)
         self.saved.append(name)
         self.id_to_perf[name] = cp.perf
         self.remove_old_checkpoints()
+        # So that no process reads the checkpoint before the instance that writes has written it.
+        vud.synchronize()
 
     @property
     def last_checkpoint_path(self):
@@ -374,12 +385,13 @@ class CheckpointManager:
         for p in to_remove:
             path = self.experiment_dir / p
             self.saved.remove(p)
-            try:
-                shutil.rmtree(path)
-            except FileNotFoundError:
-                warnings.warn(f"Old checkpoint {path} is already deleted.")
+            if self.writes_files:
+                try:
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    warnings.warn(f"Old checkpoint {path} is already deleted.")
         self.id_to_perf = {k: self.id_to_perf[k] for k in self.saved}
-        if len(self.saved) == 0 and self.experiment_dir.exists():
+        if self.writes_files and len(self.saved) == 0 and self.experiment_dir.exists():
             shutil.rmtree(self.experiment_dir)
 
     def __repr__(self):
@@ -389,6 +401,7 @@ class CheckpointManager:
             f"info={self.info!r}, n_recent_kept={self.n_recent_kept!r}, "
             f"n_best_kept={self.n_best_kept!r}, "
             f"separately_saved_state_parts={self.separately_saved_state_parts!r}, "
+            f"writes_files={self.writes_files!r}, "
             f"resuming_required={self.resuming_required!r})"
         )
 

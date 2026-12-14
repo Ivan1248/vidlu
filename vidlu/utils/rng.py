@@ -24,6 +24,15 @@ def get_rng_state() -> dict:
     return state
 
 
+def seed_global_rngs(entropy: list[int]) -> None:
+    """Seed the process-global RNGs of Python, NumPy and PyTorch (CPU and CUDA) with independent
+    seeds derived from `entropy` by `numpy.random.SeedSequence`."""
+    torch_sequence, numpy_sequence, python_sequence = np.random.SeedSequence(entropy).spawn(3)
+    torch.manual_seed(int(torch_sequence.generate_state(1, dtype=np.uint64)[0]))
+    np.random.seed(numpy_sequence.generate_state(4))
+    random.seed(int(python_sequence.generate_state(1, dtype=np.uint64)[0]))
+
+
 def to_cpu(x):
     """Recursively move all PyTorch tensors in a nested structure to CPU."""
     if isinstance(x, torch.Tensor):

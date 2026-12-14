@@ -18,6 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 from tqdm import tqdm
 
 import vidlu.modules as vm
+import vidlu.torch_utils as vtu
 import vidlu.utils.distributed as vud
 
 # from torch.utils.tensorboard import SummaryWriter
@@ -562,12 +563,10 @@ def define_training_loop_actions(
 
 def get_device(device_id: T.Optional[T.Union[str, int]], distributed: bool):
     if distributed:
-        if device_id is None:
-            rank = vud.get_local_rank()
-            return torch.device(rank)
-        else:
-            warnings.warn("The device argument should be set to None for distributed"
-                          + " training on multiple devices.")
+        if device_id is not None:
+            raise ValueError(f"{device_id=} is given, but in distributed training, the device of"
+                             " each process is that of its local rank.")
+        return vud.get_local_device()
     if device_id is None:
         if torch.cuda.device_count() == 0 \
                 and not query_user("No GPU found. Do you want to use a CPU?",
@@ -700,7 +699,8 @@ def create_checkpoint_manager(training_args: TrainingExperimentFactoryArgs, chec
                     'resume'),
         perf_func=lambda s: s.get('perf', 0),
         log_func=lambda s: s.get('log', ""),
-        name_suffix_func=lambda s: f"{s['epoch']}_{s['perf']:.3f}")
+        name_suffix_func=lambda s: f"{s['epoch']}_{s['perf']:.3f}",
+        writes_files=vud.is_main_process())
     return cpman
 
 
@@ -762,7 +762,8 @@ def make_checkpoint_evaluation_tracker(
 def load_parameters(model, params_str, params_dir):
     parameters, dest = factories.get_translated_parameters(params_str=params_str,
                                                            params_dir=params_dir)
-    module = vm.get_submodule(model, dest)
+    # `dest` and the parameter names are relative to the model, not to a distributed wrapper.
+    module = vm.get_submodule(vtu.unwrap_from_data_parallel(model), dest)
     try:
         module.load_state_dict(parameters, strict=True)
     except RuntimeError as e:
@@ -803,13 +804,13 @@ def get_device_and_distributed_flag(device_id, distributed_arg: bool | None):
     return device, distributed_arg
 
 
-def make_model_distributed(model):
-    model = DistributedDataParallel(model, device_ids=[vud.get_local_rank()])
-    for m in model.modules():
-        if type(m).__name__.startswith("Batch"):
-            model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
-            break
-    return model
+def make_model_distributed(model: nn.Module, device: torch.device) -> DistributedDataParallel:
+    """Wrap `model`, which is on `device`, in `DistributedDataParallel`, with its batch
+    normalization layers converted to `SyncBatchNorm`."""
+    # PyTorch requires the conversion before the wrapping. It leaves a model without batch
+    # normalization unchanged.
+    model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+    return DistributedDataParallel(model, device_ids=[device])
 
 
 def init_model(model_str: str, input_adapter_str: str, verbosity, device, distributed: bool,
@@ -820,7 +821,7 @@ def init_model(model_str: str, input_adapter_str: str, verbosity, device, distri
                                     data=data, device=device, namespace=namespace,
                                     verbosity=verbosity)
         if distributed:
-            model = make_model_distributed(model)
+            model = make_model_distributed(model, device)
     print(f"Model initialized in {sw.time:.2f} s.")
     return model
 

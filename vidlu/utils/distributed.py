@@ -68,8 +68,48 @@ def get_local_rank(multi_node=IS_MULTI_NODE) -> int:
     return dist.get_rank()
 
 
+def get_local_device() -> torch.device:
+    """Return the CUDA device of the current process: the one with the index of the local rank."""
+    return torch.device("cuda", get_local_rank())
+
+
 def is_main_process() -> bool:
     return get_global_rank() == 0
+
+
+def run_in_local_processes(function, num_processes: int, args: tuple = ()):
+    """Run `function(*args)` in `num_processes` new processes on this machine, which form a
+    process group with the `gloo` backend, and wait for them to finish.
+
+    For tests and debugging of distributed code without `torchrun`. A process gets its rank from
+    `get_global_rank`. An exception in a process is raised in the caller. The processes are started
+    with `spawn`, so `function` must be importable by its name, e.g. a module-level function.
+    """
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    mp.spawn(_run_in_process_group, args=(num_processes, port, function, args),
+             nprocs=num_processes, join=True)
+
+
+def _run_in_process_group(rank, num_processes, port, function, args):
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank,
+                            world_size=num_processes)
+    try:
+        function(*args)
+    finally:
+        dist.destroy_process_group()
+
+
+def all_gather(tensor: torch.Tensor) -> list[torch.Tensor]:
+    """Return `tensor` of every process of the process group, in the order of the ranks. The
+    tensors must have the same shape in all processes."""
+    tensors = [torch.empty_like(tensor) for _ in range(dist.get_world_size())]
+    dist.all_gather(tensors, tensor.contiguous())
+    return tensors
 
 
 def synchronize():

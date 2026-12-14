@@ -57,6 +57,11 @@ class FreezeThenFinetune(TrainerExtension):
         self.finetune_trainability = finetune_trainability
 
     def initialize(self, trainer):
+        if isinstance(trainer.model, torch.nn.parallel.DistributedDataParallel):
+            # The wrapper averages the gradients of the parameters that were trainable when it
+            # was created. Gradients of parameters that a phase makes trainable later would not be
+            # averaged over the processes.
+            raise NotImplementedError("FreezeThenFinetune does not support distributed training.")
         num_finetune_epochs = trainer.epoch_count - self.num_frozen_epochs
         if num_finetune_epochs <= 0:
             raise ValueError(
