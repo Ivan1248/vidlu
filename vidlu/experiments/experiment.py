@@ -63,7 +63,7 @@ class TrainingExperimentFactoryArgs:
 def get_report_iters(eval_count, iter_count, type_=set):
     """Evenly distributes 0-based iteration indices."""
     if eval_count > iter_count:
-        return type_(range(eval_count))
+        return type_(range(iter_count))
     return type_(np.unique(np.linspace(0.5, iter_count + 0.5, eval_count + 1, dtype=int)[1:] - 1))
 
 
