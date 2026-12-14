@@ -806,6 +806,20 @@ Two things are specific to this architecture:
 
 Requires transformers ≥ 5.x. `causal-conv1d` and `flash-linear-attention` are optional; without them the Gated-DeltaNet layers fall back to a correct but slower pure-torch path.
 
+### Fine-tuning on several GPUs
+
+Data-parallel training starts one process per GPU with `torchrun` and needs `--distributed`, e.g. Qwen3.8-27B (the Qwen3.5 architecture) on 2 GPUs:
+
+```bash
+torchrun --standalone --nproc_per_node 2 scripts/run.py train "irap_gaim.make_vlm_data('iRAP-Vietnam-2026-11-26')" "id" "irap_gaim.Qwen35Classifier,model_id='Qwen/Qwen3.8-27B'" "irap_gaim.qwen35_vlm_finetune_trainer" --metrics "irap_gaim.get_irap_metrics(data.train, output_kind='hard')" --distributed
+```
+
+- **Batch size:** the trainer's `batch_size` is that of all processes together and must be a multiple of their number. Each process accumulates the gradients of `gradient_accumulation_steps` batches, and the gradients are averaged over the processes once, before the optimizer step. So the effective batch is `batch_size × gradient_accumulation_steps` whatever the number of GPUs. Qwen3.8-27B fits only 1 example per GPU, so 4 GPUs need `"irap_gaim.qwen35_vlm_finetune_trainer,batch_size=4"`.
+- **Model copies:** every process loads the base model on its GPU. Only the LoRA weights are broadcast from the first process and averaged.
+- **Evaluation:** every process evaluates the whole split, so the metrics are those of the whole split, as on one GPU, and evaluation takes as long as on one GPU.
+- **Checkpoints:** only the first process writes them, and they are the same as those of training on one GPU, so either kind loads into the other.
+- **Communication:** the processes communicate through NCCL. `VIDLU_DIST_INIT` selects another backend.
+
 ### Custom prompts on a fine-tuned checkpoint
 
 Training saves adapter-only checkpoints under the experiment directory. Both are printed by `run.py`, given the same four positional argument strings the training command used (`--metrics`, `-r` and the like do not affect the path):
@@ -885,7 +899,7 @@ Two caveats apply to all three:
 
 #### Comparing session granularities
 
-Four runs: the pretrained model and the fine-tuned one, each evaluated with all attributes in one session and with one session per attribute. Everything else is held constant — same datasets, same prompt YAML, same `detail_level`, same response scheme, greedy decoding, same metrics — and both models load through `load_base_classifier` / `load_finetuned_classifier`, so they share a backend, quantization and generation path and differ only in the LoRA adapter. `-r best` finds the checkpoint only if `DATA`, `MODEL` and `TRAINER` are the strings the model was trained with, since they determine the experiment directory.
+Four runs: the pretrained model and the fine-tuned one, each evaluated with all attributes in one session and with one session per attribute. Everything else is held constant — same datasets, same prompt YAML, same `detail_level`, same response scheme, greedy decoding, same metrics — and both are the experiment's model, `run_zero_shot_eval` with its LoRA adapter bypassed (`without_adapter`), so they share a backend, quantization and generation path and differ only in the adapter. The base model is loaded once, which matters for the larger VLMs: two 4-bit copies of Qwen3.8-27B do not leave room for generation on a 48 GiB GPU. `-r best` finds the checkpoint only if `DATA`, `MODEL` and `TRAINER` are the strings the model was trained with, since they determine the experiment directory.
 
 ```bash
 DATA="irap_gaim.make_vlm_data('iRAP-BH', detail_level='attr_desc_vals', response_scheme='standard')"
@@ -893,7 +907,7 @@ MODEL="irap_gaim.Qwen3VLClassifier,lora_r=64"
 TRAINER="irap_gaim.vlm_finetune_trainer,batch_size=2,eval_batch_size=4"
 PRED=vidlu_irap_gaim.vlm.finetuning.predictor
 
-# Pretrained (no -r: there is no checkpoint to load)
+# Pretrained (no -r: the adapter is bypassed, so there is no checkpoint to load)
 python scripts/run.py test "$DATA" id "$MODEL" "$TRAINER" \
   -m "$PRED:run_zero_shot_eval(e,attrs_per_session=None,output_subdir='sess/zs_all')"
 python scripts/run.py test "$DATA" id "$MODEL" "$TRAINER" \

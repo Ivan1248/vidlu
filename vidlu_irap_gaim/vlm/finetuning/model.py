@@ -9,6 +9,7 @@ Each classifier:
 """
 
 from typing import Any, Sequence
+import contextlib
 import os
 import warnings
 
@@ -16,6 +17,7 @@ import numpy as np
 import torch
 from PIL import Image
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 
 from vidlu.torch_utils import map_tensors
 
@@ -37,17 +39,50 @@ from vidlu_irap_gaim.vlm.models.thinking import (
 
 # ----- shared tokenization helpers (used by subclass tokenize_batch) ----------
 
+# The label of tokens that the loss leaves out (prompt and padding), as in transformers' losses.
+IGNORED_LABEL = -100
+
+
 def _create_labels_with_prompt_mask(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     response_start_positions: list[int],
 ) -> torch.Tensor:
-    """Clones input_ids and masks prompt and padding tokens to -100 for CE loss."""
+    """Clones input_ids and masks prompt and padding tokens to `IGNORED_LABEL` for CE loss."""
     labels = input_ids.clone()
     for i, response_start in enumerate(response_start_positions):
-        labels[i, :response_start] = -100
-        labels[i, attention_mask[i] == 0] = -100
+        labels[i, :response_start] = IGNORED_LABEL
+        labels[i, attention_mask[i] == 0] = IGNORED_LABEL
     return labels
+
+
+def forward_with_response_loss(model: nn.Module, labels: torch.Tensor, **inputs):
+    """Runs a causal language model of transformers and computes its loss for `labels`, with the
+    logits computed only at the positions that predict a label.
+
+    The loss is that of `model(**inputs, labels=labels)`: the mean cross-entropy, in fp32, of the
+    labels other than `IGNORED_LABEL`, each predicted at the previous position. But that computes
+    the logits of every position, B × L × vocabulary in bf16 and again in fp32 for the loss,
+    while only the response has labels: about 250 of the 3,200 tokens of an iRAP example, and the
+    vocabulary of Qwen3.5 has 248,320 entries. Here the logits are computed only at the positions
+    that predict a label in some example of the batch (`logits_to_keep`).
+
+    Args:
+        model: A causal language model of transformers that takes `logits_to_keep`.
+        labels: (B, L) target token IDs, `IGNORED_LABEL` where there is no target.
+        **inputs: The other inputs of the model.
+
+    Returns:
+        The output of the model, with the loss, and with the logits at those positions only,
+        (B, K, vocabulary).
+    """
+    next_labels = labels[:, 1:]  # the label that each position predicts
+    positions = (next_labels != IGNORED_LABEL).any(dim=0).nonzero().squeeze(1)
+    outputs = model(**inputs, logits_to_keep=positions)
+    outputs["loss"] = nn.functional.cross_entropy(
+        outputs.logits.float().flatten(0, 1), next_labels[:, positions].flatten(),
+        ignore_index=IGNORED_LABEL)
+    return outputs
 
 
 def _compute_response_start_positions(
@@ -78,6 +113,53 @@ def _compute_response_start_positions(
         first_real_token = int((mask == 1).long().argmax())
         positions.append(first_real_token + prompt_only_len)
     return positions
+
+
+# ----- generation helpers -----------------------------------------------------
+
+# Per-token input -> the values of a generated token, as a (B, 1) or (1, 1) tensor, from the
+# values of the prompt (see `extend_generation_inputs`).
+_GENERATED_TOKEN_INPUT_VALUES = {
+    "attention_mask": lambda values: values.new_ones(1, 1),
+    "mm_token_type_ids": lambda values: values.new_zeros(1, 1),  # text
+    "token_type_ids": lambda values: values[:, -1:],
+}
+
+
+def extend_generation_inputs(inputs: dict[str, Any], prefix_ids: torch.Tensor) -> dict[str, Any]:
+    """The inputs of a `generate` call that continues from `prefix_ids`: the prompt
+    `inputs["input_ids"]` followed by tokens generated from it.
+
+    The per-token inputs of the processor are extended to the length of the prefix as `generate`
+    extends them for the tokens it generates (`_update_model_kwargs_for_generation` in
+    transformers 5): the attention mask with ones, `mm_token_type_ids` with zeros (text), and
+    `token_type_ids` with their last value. A model that indexes them with the length of
+    `input_ids`, such as Qwen3.5 when it computes the multimodal positions, fails on inputs of
+    the length of the prompt.
+
+    Args:
+        inputs: The inputs of the `generate` call that generated from the prompt.
+        prefix_ids: (B, L) the prompt followed by the generated tokens.
+
+    Raises:
+        ValueError: If `inputs` has another per-token tensor: its values for the generated tokens
+            are unknown, and keeping it at the length of the prompt would be wrong.
+    """
+    num_rows, prompt_len = inputs["input_ids"].shape
+    num_new = prefix_ids.shape[1] - prompt_len
+
+    extended = dict(inputs, input_ids=prefix_ids)
+    for key, get_generated_values in _GENERATED_TOKEN_INPUT_VALUES.items():
+        if (values := inputs.get(key)) is not None:
+            extended[key] = torch.cat(
+                [values, get_generated_values(values).expand(num_rows, num_new)], dim=1)
+    if unknown := [key for key, value in inputs.items()
+                   if key != "input_ids" and key not in _GENERATED_TOKEN_INPUT_VALUES
+                   and isinstance(value, torch.Tensor)
+                   and value.shape[:2] == (num_rows, prompt_len)]:
+        raise ValueError(f"Inputs {unknown} have one value per prompt token, and it is unknown how"
+                         + " to extend them to the generated tokens.")
+    return extended
 
 
 # ----- base classifier --------------------------------------------------------
@@ -313,6 +395,17 @@ class _BaseVLMClassifier(nn.Module):
             [image], [prompt], max_response_tokens=max_response_tokens, amp=amp,
             min_new_tokens=min_new_tokens)[0]
 
+    @contextlib.contextmanager
+    def without_adapter(self):
+        """A context in which the model is the pretrained one: the LoRA adapter is bypassed.
+
+        For comparing the pretrained and the fine-tuned model with the same loaded weights,
+        quantization and generation path, without loading the base model a second time.
+        """
+        self._load()
+        with self._model.disable_adapter() if self.use_lora else contextlib.nullcontext():
+            yield
+
     @property
     def tokenizer(self):
         """The text tokenizer, for callers that need to measure token lengths.
@@ -441,10 +534,7 @@ class _BaseVLMClassifier(nn.Module):
                               dtype=reasoning_output_ids.dtype)], dim=1
             )
 
-        continuation_inputs = dict(inputs)
-        continuation_inputs["input_ids"] = prefix_ids
-        # Batch size is 1 here, so there is no padding to mask out.
-        continuation_inputs["attention_mask"] = torch.ones_like(prefix_ids)
+        continuation_inputs = extend_generation_inputs(inputs, prefix_ids)
         # Resolved against the extended prefix: the reasoning block shares the context window.
         budget = self._resolve_response_budget(response_budget, prefix_ids.shape[1])
         with torch.no_grad(), autocast:
@@ -546,9 +636,9 @@ class _BaseVLMClassifier(nn.Module):
         labels = _create_labels_with_prompt_mask(
             inputs["input_ids"], inputs["attention_mask"], response_start_positions
         )
-        if (labels != -100).sum().item() == 0:
+        if (labels != IGNORED_LABEL).sum().item() == 0:
             raise RuntimeError(
-                f"All labels are masked (-100): the response was completely "
+                f"All labels are masked ({IGNORED_LABEL}): the response was completely "
                 f"truncated. seq_len={inputs['input_ids'].shape[1]}, "
                 f"max_length={max_length}, "
                 f"response_start_positions={response_start_positions}."
@@ -627,6 +717,15 @@ class _BaseVLMClassifier(nn.Module):
 
         trainable_params = sum(p.numel() for p in self._model.parameters() if p.requires_grad)
 
+        # Every process of distributed training loads the same frozen weights from the hub and
+        # computes the same buffers, so `DistributedDataParallel` should neither broadcast them
+        # from the first process when it wraps the model (about 15 GB for a 27B model in 4 bits)
+        # nor synchronize the buffers before each forward pass. It still broadcasts the LoRA
+        # weights, whose initialization is random.
+        DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(
+            self, [name for name, p in self.named_parameters() if not p.requires_grad]
+                  + [name for name, _ in self.named_buffers()])
+
         if self.use_gradient_checkpointing:
             # No need to clear config.use_cache: in transformers v5 forward()
             # defaults use_cache to None and never reads it off the config, and
@@ -667,18 +766,18 @@ class _BaseVLMClassifier(nn.Module):
         labels: torch.Tensor | None = None,
         **kwargs,
     ):
+        """Runs the model. With `labels`, the output has the loss, and the logits only at the
+        positions that predict a label (see `forward_with_response_loss`)."""
         if not self._loaded:
             raise RuntimeError(
                 "Model not loaded. Ensure initialize() was called "
                 "(this happens automatically in Vidlu's build_and_init_model)."
             )
-        return self._model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            pixel_values=pixel_values,
-            labels=labels,
-            **kwargs,
-        )
+        inputs = dict(input_ids=input_ids, attention_mask=attention_mask,
+                      pixel_values=pixel_values, **kwargs)
+        if labels is None:
+            return self._model(**inputs)
+        return forward_with_response_loss(self._model, labels, **inputs)
 
     def generate(self, **kwargs):
         if not self._loaded:
@@ -697,11 +796,22 @@ class _BaseVLMClassifier(nn.Module):
 
     # --- adapter-only checkpointing -------------------------------------------
 
-    def state_dict(self, *args, **kwargs) -> dict[str, Any]:
+    def state_dict(self, *args, destination=None, prefix="", keep_vars=False) -> dict[str, Any]:
         """Returns only LoRA adapter weights + config metadata.
 
         Reduces checkpoint size from ~10s of GB to ~100s of MB.
+
+        Only `load_state_dict` of the classifier can load it, so it must be called on the
+        classifier itself. Raises an error when called through a parent module or a wrapper such
+        as `DistributedDataParallel`, which pass `destination` and `prefix`. Otherwise the parent
+        would get none of it: a parent collects the states of its submodules in `destination`.
+        Use `vidlu.torch_utils.unwrap_from_data_parallel` for a wrapped classifier.
         """
+        if args or destination is not None or prefix:
+            raise RuntimeError(
+                f"{type(self).__name__}.state_dict was called through a parent module or a"
+                f" wrapper ({prefix=}). Call it on the classifier itself, e.g. via"
+                f" vidlu.torch_utils.unwrap_from_data_parallel.")
         if not self._loaded:
             return {"_config": self._get_config_dict()}
 

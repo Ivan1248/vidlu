@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vidlu_irap_gaim.vlm.finetuning.model import _BaseVLMClassifier
+from vidlu_irap_gaim.vlm.finetuning.model import _BaseVLMClassifier, extend_generation_inputs
 from vidlu_irap_gaim.vlm.models.thinking import QWEN_THINKING_END
 
 # One "token" per vocabulary entry; ids index into this list so decoding is
@@ -65,11 +65,17 @@ class _ScriptedModel:
         self.config = _Config(context_length)
 
     def generate(self, input_ids=None, max_new_tokens=None, **kwargs):
+        # As Qwen3.5 does when it computes the multimodal positions (`get_rope_index`).
+        for key in ("attention_mask", "mm_token_type_ids", "token_type_ids"):
+            if key in kwargs and kwargs[key].shape != input_ids.shape:
+                raise IndexError(f"{key} has the shape {tuple(kwargs[key].shape)}, but input_ids"
+                                 + f" {tuple(input_ids.shape)}.")
         script = self.scripts.pop(0)
         emitted = script[:max_new_tokens]
         self.calls.append({"prompt_len": input_ids.shape[1],
                            "max_new_tokens": max_new_tokens,
-                           "prompt_ids": input_ids[0].tolist()})
+                           "prompt_ids": input_ids[0].tolist(),
+                           "kwargs": kwargs})
         new = torch.tensor([[ID[t] for t in emitted]], dtype=input_ids.dtype)
         return torch.cat([input_ids, new], dim=1)
 
@@ -83,16 +89,17 @@ class _Classifier(_BaseVLMClassifier):
         self._processor = _StubProcessor()
 
 
-def _inputs(prompt_len=2):
+def _inputs(prompt_len=2, **other_inputs):
     ids = torch.zeros(1, prompt_len, dtype=torch.long)
-    return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    return {"input_ids": ids, "attention_mask": torch.ones_like(ids), **other_inputs}
 
 
-def _run(scripts, *, enable_thinking, thinking_budget=3, response_budget=3):
+def _run(scripts, *, enable_thinking, thinking_budget=3, response_budget=3, inputs=None):
     model = _Classifier(scripts, enable_thinking=enable_thinking,
                         thinking_budget=thinking_budget)
     # `_generate_within_budget` generates for a whole batch; these tests drive one row.
-    (text,), (is_truncated,) = model._generate_within_budget(_inputs(), response_budget, amp=False)
+    (text,), (is_truncated,) = model._generate_within_budget(
+        _inputs() if inputs is None else inputs, response_budget, amp=False)
     return text, is_truncated, model._model.calls
 
 
@@ -181,6 +188,43 @@ def test_truncation_after_forced_close_reflects_the_response_only():
     )
     assert len(calls) == 2
     assert is_truncated is True, "the response, not the reasoning, overran"
+
+
+# ----- inputs of the continuation -------------------------------------------------
+
+def test_the_continuation_gets_the_token_types_of_the_whole_prefix():
+    """The defect this prevents: the continuation kept the prompt's `mm_token_type_ids`, and
+    Qwen3.5 failed on them when its reasoning reached the budget (2026-12-12)."""
+    inputs = _inputs(mm_token_type_ids=torch.tensor([[0, 1]]))  # a text token and an image token
+    text, _, calls = _run([["reasoning", "reasoning", "reasoning"], ["1:", "Urban", "<eos>"]],
+                          enable_thinking=True, thinking_budget=3, inputs=inputs)
+    # 2 prompt tokens + 3 reasoning tokens + 1 forced delimiter, all generated tokens are text.
+    assert calls[1]["kwargs"]["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 0, 0]]
+    assert calls[1]["kwargs"]["attention_mask"].tolist() == [[1] * 6]
+    assert text.endswith("1: Urban <eos>")
+
+
+def test_generation_inputs_are_extended_as_transformers_extends_them():
+    inputs = {"input_ids": torch.tensor([[5, 6, 7]]), "attention_mask": torch.tensor([[0, 1, 1]]),
+              "mm_token_type_ids": torch.tensor([[0, 1, 0]]),
+              "token_type_ids": torch.tensor([[0, 1, 1]]),
+              "pixel_values": torch.ones(4, 8)}
+    prefix_ids = torch.tensor([[5, 6, 7, 8, 9]])
+
+    extended = extend_generation_inputs(inputs, prefix_ids)
+
+    assert extended["input_ids"] is prefix_ids
+    assert extended["attention_mask"].tolist() == [[0, 1, 1, 1, 1]]
+    assert extended["mm_token_type_ids"].tolist() == [[0, 1, 0, 0, 0]]
+    assert extended["token_type_ids"].tolist() == [[0, 1, 1, 1, 1]]
+    assert extended["pixel_values"] is inputs["pixel_values"]
+    assert inputs["attention_mask"].tolist() == [[0, 1, 1]], "the inputs are not changed"
+
+
+def test_an_unknown_per_token_input_is_reported():
+    inputs = _inputs(prompt_len=3, some_ids=torch.zeros(1, 3, dtype=torch.long))
+    with pytest.raises(ValueError, match="some_ids"):
+        extend_generation_inputs(inputs, torch.zeros(1, 5, dtype=torch.long))
 
 
 # ----- no response limit --------------------------------------------------------

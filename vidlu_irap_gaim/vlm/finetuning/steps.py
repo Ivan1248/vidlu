@@ -15,6 +15,7 @@ import warnings
 
 import torch
 
+import vidlu.torch_utils as vtu
 from vidlu.metrics import OutputKind
 from vidlu.utils.collections import NameDict
 from vidlu_irap_gaim.vlm.models.generation import bf16_autocast, warn_if_truncated
@@ -145,7 +146,12 @@ def _move_tokenized_to_device(tokenized: dict, device) -> dict:
 class VLMTrainStep:
     """Training step for VLM fine-tuning with gradient accumulation.
 
-    Backend-agnostic: delegates tokenization to ``trainer.model.tokenize_batch``.
+    Backend-agnostic: delegates tokenization to the classifier's ``tokenize_batch``.
+
+    With distributed training, ``trainer.model`` is a ``DistributedDataParallel`` wrapper of the
+    classifier. The forward pass goes through the wrapper, so that the backward pass averages the
+    gradients over the processes, and does so only before an optimizer step. Tokenization goes
+    to the classifier itself, which the wrapper doesn't expose.
     """
 
     amp: bool = True
@@ -156,12 +162,13 @@ class VLMTrainStep:
 
     def __call__(self, trainer, batch) -> NameDict:
         model = trainer.model
+        classifier = vtu.unwrap_from_data_parallel(model)
         model.train()
         device = next(model.parameters()).device
 
         profile_step = os.environ.get("VLM_PROFILE_STEP") == "1"
         t0 = time.perf_counter() if profile_step else None
-        tokenized = model.tokenize_batch(
+        tokenized = classifier.tokenize_batch(
             images=batch["image"],
             prompts=batch["prompt"],
             responses=batch["response"],
@@ -175,15 +182,16 @@ class VLMTrainStep:
         autocast = bf16_autocast(self.amp)
         # Forward kwargs: pass everything except `target` (kept for metrics).
         forward_kwargs = {k: v for k, v in tokenized.items() if k != "target"}
-        with autocast:
-            outputs = model(**forward_kwargs)
-            loss = outputs.loss / self.gradient_accumulation_steps
-
-        loss.backward()
-        t_gpu_end = time.perf_counter() if profile_step else None
         self._accum_count += 1
+        is_last_accumulation_step = self._accum_count >= self.gradient_accumulation_steps
+        with vtu.gradient_sync(model, enabled=is_last_accumulation_step):
+            with autocast:
+                outputs = model(**forward_kwargs)
+                loss = outputs.loss / self.gradient_accumulation_steps
+            loss.backward()
+        t_gpu_end = time.perf_counter() if profile_step else None
 
-        if self._accum_count >= self.gradient_accumulation_steps:
+        if is_last_accumulation_step:
             trainer.optimizer.step()
             trainer.optimizer.zero_grad()
             self._accum_count = 0
@@ -273,7 +281,9 @@ class VLMEvalStep:
     def __call__(self, trainer, batch) -> NameDict:
         self._ensure_dataset_config(trainer)
 
-        model = trainer.model
+        # The classifier itself, not a distributed wrapper: the wrapper doesn't expose
+        # tokenization and generation, and evaluation has no gradients to average.
+        model = vtu.unwrap_from_data_parallel(trainer.model)
         model.eval()
         device = next(model.parameters()).device
 

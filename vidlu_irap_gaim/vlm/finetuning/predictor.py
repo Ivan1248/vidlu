@@ -3,10 +3,10 @@ Predictor wrapping a `_BaseVLMClassifier` so the shared evaluation pipeline can 
 
 The classifier owns the chat template, the vision preprocessing and the
 generation path, so evaluation during training and evaluation afterwards cannot
-diverge. `load_base_classifier` / `load_finetuned_classifier` produce the
-pretrained and the fine-tuned model through that same path, which is what makes
-their scores comparable: same backend, same quantization, same prompts, and only
-the LoRA adapter differing.
+diverge. `run_zero_shot_eval` and `run_full_eval` evaluate the pretrained and
+the fine-tuned model through that same path, which is what makes their scores
+comparable: same backend, same quantization, same prompts, and only the LoRA
+adapter differing.
 """
 
 from pathlib import Path
@@ -15,23 +15,23 @@ from typing import Any, Collection, Mapping, Sequence
 import irap_evaluation as ie
 from PIL import Image
 
+import vidlu.torch_utils as vtu
 from vidlu_irap_gaim.vlm.models.base import BaseVLMPredictor
 from vidlu_irap_gaim.vlm.models.generation import warn_if_truncated
 from vidlu_irap_gaim.vlm.response_scheme import DEFAULT_RESPONSE_TOKEN_MARGIN
 from .model import _BaseVLMClassifier
-from .loading import load_base_classifier
 from vidlu_irap_gaim.tools.vlm_inference import run_evaluation_on_data_entries
 
 
 class VLMClassifierPredictor(BaseVLMPredictor):
     """Predictor wrapping a loaded `_BaseVLMClassifier` for evaluation.
 
-    Serves the pretrained model and a fine-tuned one alike -- `use_lora=False`
-    (what `load_base_classifier` passes) simply means there is no adapter -- so
-    the name says "classifier", not "fine-tuned".
+    Serves the pretrained model and a fine-tuned one alike -- a classifier without
+    an adapter (`use_lora=False`), or with its adapter bypassed, is the pretrained
+    model -- so the name says "classifier", not "fine-tuned".
 
     Usage:
-        predictor = VLMClassifierPredictor(trainer.model)
+        predictor = VLMClassifierPredictor(vtu.unwrap_from_data_parallel(trainer.model))
         result = run_evaluation(test_dataset, predictor, output_dir, model_info)
 
     Args:
@@ -118,44 +118,37 @@ class VLMClassifierPredictor(BaseVLMPredictor):
         return results
 
 
-def run_zero_shot_eval(experiment, split_prefix: str = "test", *, model_id: str | None = None,
-                       load_in_4bit: bool | None = None, output_subdir: str = "vlm_zero_shot_eval",
-                       method_name: str | None = None, seed: int | None = None, **kwargs):
+def run_zero_shot_eval(experiment, split_prefix: str = "test", *,
+                       output_subdir: str = "vlm_zero_shot_eval", method_name: str | None = None,
+                       seed: int | None = None, **kwargs):
     """Evaluates the *pretrained* model on the experiment's datasets.
 
     The counterpart of `run_full_eval`: same datasets, same prompts, same
-    generation path, no LoRA adapter. Defaults to the experiment model's own
-    `model_id` and quantization so that the only difference between the two runs
-    is the adapter -- the comparison is otherwise not attributable to it.
+    generation path, no LoRA adapter. It evaluates the experiment's own model with
+    its adapter bypassed (`without_adapter`), so the only difference between the
+    two runs is the adapter, and the base model, which takes most of a GPU for the
+    larger VLMs, is not loaded a second time.
 
-    Called from run.py test with no `-r`, since there is no checkpoint to load::
+    Called from run.py test; with or without `-r`, the adapter is not used::
 
         python scripts/run.py test ... -m "vidlu_irap_gaim.vlm.finetuning.predictor:run_zero_shot_eval(e,attrs_per_session=1)"
 
     Args:
         experiment: TrainingExperiment instance from Vidlu.
         split_prefix: Prefix for splits to evaluate ("test", "val").
-        model_id: Base model to load. None uses the experiment model's.
-        load_in_4bit: None uses the experiment model's setting.
         output_subdir: Subdirectory under the experiment dir for the results.
         method_name: The method name in the prediction files. Defaults to the model ID.
         seed: The model's seed in the prediction files.
         **kwargs: Passed to `run_eval` (attrs_per_session, ...).
     """
-    trained = experiment.trainer.model
-    classifier = load_base_classifier(
-        model_id if model_id is not None else trained.model_id,
-        classifier_class=type(trained),
-        device=next(trained.parameters()).device,
-        load_in_4bit=trained.load_in_4bit if load_in_4bit is None else load_in_4bit,
-        enable_thinking=trained.enable_thinking,
-    )
+    classifier = vtu.unwrap_from_data_parallel(experiment.trainer.model)
     # The training data of the base VLM is not published.
     model_info = ie.ModelInfo(method_name=method_name or classifier.model_id,
                               training_splits=(), early_stopping_splits=(), seed=seed,
                               other_training_datasets=None)
-    return run_eval(classifier, experiment.data, split_prefix,
-                    experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)
+    with classifier.without_adapter():
+        return run_eval(classifier, experiment.data, split_prefix,
+                        experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)
 
 
 def run_full_eval(experiment, split_prefix: str = "test", *,
@@ -185,8 +178,9 @@ def run_full_eval(experiment, split_prefix: str = "test", *,
         ds for key, ds in experiment.data.items() if key.startswith(split_prefix))
     model_info = make_model_info_from_experiment(experiment, predicted_dataset, method_name, seed,
                                                  other_training_datasets)
-    return run_eval(experiment.trainer.model, experiment.data, split_prefix,
-                    experiment.cpman.experiment_dir / output_subdir, model_info, **kwargs)
+    return run_eval(vtu.unwrap_from_data_parallel(experiment.trainer.model), experiment.data,
+                    split_prefix, experiment.cpman.experiment_dir / output_subdir, model_info,
+                    **kwargs)
 
 
 def run_eval(
