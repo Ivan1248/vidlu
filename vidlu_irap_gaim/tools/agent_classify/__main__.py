@@ -46,8 +46,12 @@ def _cmd_prepare(args):
         output_dir=args.output_dir,
         limit=args.limit,
         prompt_config=args.prompt_config,
+        context_offsets=args.context_offsets,
     )
     predictions = agent_artifact_paths(args.output_dir, args.dataset, args.split)["predictions"]
+    # The options that select the scored segments and the context window of the prediction file.
+    run_options = "" if args.limit is None else f" --limit {args.limit}"
+    run_options += " --context-offsets " + " ".join(map(str, args.context_offsets))
     print(f"\nDone. Files written to {result['tasks_file'].parent}/")
     print(f"  Task list:    {result['tasks_file'].name}")
     print(f"  Agent prompt: {result['prompt_file'].name}")
@@ -55,7 +59,7 @@ def _cmd_prepare(args):
         "\nNext: have the agent follow the prompt (it writes "
         f"{predictions.name}), then run:\n"
         f"  python -m vidlu_irap_gaim.tools.agent_classify evaluate "
-        f"--dataset {args.dataset} --split {args.split} --predictions {predictions}"
+        f"--dataset {args.dataset} --split {args.split}{run_options} --predictions {predictions}"
     )
 
 
@@ -69,6 +73,8 @@ def _cmd_claude(args):
         limit=args.limit,
         num_workers=args.num_workers,
         effort=args.effort,
+        context_offsets=args.context_offsets,
+        num_examples=args.num_examples,
         prompt_config=args.prompt_config,
         wait_for_reset=args.wait_for_reset,
     )
@@ -81,6 +87,8 @@ def _cmd_evaluate(args):
         split=args.split,
         output_dir=args.output_dir,
         method_name=args.method_name,
+        limit=args.limit,
+        context_offsets=args.context_offsets,
     )
 
 
@@ -100,6 +108,13 @@ def main():
     common.add_argument("--output-dir", default="agent_run",
                         help="Shared run directory for the tasks, prompt, agent predictions, "
                              "and evaluation results (default: agent_run)")
+    common.add_argument("--limit", type=int, default=None,
+                        help="Number of segments, evenly spaced over the split (default: all). "
+                             "Evaluate a run with its limit.")
+    common.add_argument("--context-offsets", type=int, nargs="+", default=[0],
+                        help="Positions along the road, relative to the segment in driving "
+                             "order, of the frames that the agent gets, e.g. 0 -1 -4. They must "
+                             "contain 0. Evaluate a run with its offsets. (default: 0)")
 
     # Arguments of the subcommands that build the prompt.
     prompt = argparse.ArgumentParser(add_help=False)
@@ -112,8 +127,6 @@ def main():
     p_prepare = subparsers.add_parser(
         "prepare", parents=[common, prompt],
         help="Generate the agent task list and prompt")
-    p_prepare.add_argument("--limit", type=int, default=None,
-                           help="Maximum number of segments to include (default: all)")
     p_prepare.set_defaults(func=_cmd_prepare)
 
     p_claude = subparsers.add_parser(
@@ -125,12 +138,13 @@ def main():
     p_claude.add_argument("--frame-size", required=True, choices=["default", "full"],
                           help="default: the frame the other models get (by default 384x288). "
                                "full: the source image at full resolution.")
-    p_claude.add_argument("--limit", type=int, default=None,
-                          help="Number of segments, evenly spaced over the split (default: all)")
     p_claude.add_argument("--num-workers", type=int, default=4,
                           help="Number of concurrent calls (default: 4)")
     p_claude.add_argument("--effort", required=True,
                           help="claude --effort value, e.g. high (see claude --help)")
+    p_claude.add_argument("--num-examples", type=int, default=0,
+                          help="Number of labeled examples from the training split, with the "
+                               "same frames as the segment to classify (default: 0)")
     p_claude.add_argument("--wait-for-reset", action="store_true",
                           help="When the usage limit is reached, wait until it resets and continue "
                                "(default: stop, and running the command again continues the run)")

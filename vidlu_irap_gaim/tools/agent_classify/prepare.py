@@ -14,19 +14,20 @@ The agent then writes ``agent_predictions_<ds>_<split>.json``, which
 """
 
 import json
+import typing as T
 from pathlib import Path
 
 from irap_data import BH_DATASET_NAME
 
+from ._common import agent_artifact_paths, load_split_and_attrs, select_segment_ids
+
 
 def _build_segment_entries(dataset, limit: int | None) -> list[dict]:
     """Build the segment list with absolute image paths and context image paths."""
-    context_offsets = dataset.context_offsets  # e.g. (0, -1, -4)
-    primary_offset_idx = context_offsets.index(0)
+    primary_offset_idx = dataset.context_offsets.index(0)
 
     entries = []
-    segment_ids = dataset.segment_ids if limit is None else dataset.segment_ids[:limit]
-    for sid in segment_ids:
+    for sid in select_segment_ids(dataset.segment_ids, limit):
         context_ids = dataset.segment_id_to_context_ids[sid]  # tuple, one per context offset
         primary_sid = context_ids[primary_offset_idx]
         primary_path = dataset.seg_to_paths.get(primary_sid, {}).get("rgb")
@@ -91,8 +92,8 @@ def _render_prompt(
         f"   already-processed segments (resumability).",
         "3. For each segment (in order):",
         "   - Use `view_file` (or equivalent) to open `image_path`.",
-        "   - Optionally view `context_image_paths` for temporal context",
-        "     (earlier frames from the same road).",
+        "   - Optionally view `context_image_paths` for context",
+        "     (frames of other segments of the same road).",
         "   - Classify **every attribute** listed in the *Attributes* section below.",
         "   - Record your predictions.",
         f"4. After processing all segments (or after a reasonable batch), write results to",
@@ -140,6 +141,7 @@ def prepare_agent_tasks(
     output_dir: str | Path = "agent_tasks",
     limit: int | None = None,
     prompt_config: str | None = None,
+    context_offsets: T.Sequence[int] = (0,),
 ) -> dict:
     """Generate ``agent_tasks.json`` and ``agent_prompt_rendered.md``.
 
@@ -147,21 +149,23 @@ def prepare_agent_tasks(
         dataset_name: A key of ``irap_data.IRAP_DATASET_FACTORIES``, e.g. ``"iRAP-BH"``.
         split: Dataset split (``"train"``, ``"val"``, ``"test"``).
         output_dir: Directory to write the generated files.
-        limit: Maximum number of segments to include (default: all).
+        limit: Number of segments, evenly spaced over the split (default: all). Evaluate with
+            the same limit.
         prompt_config: Path to a custom ``attribute_prompts.yaml``.
+        context_offsets: The offsets of the segments whose images the tasks list, relative to
+            the segment along its road in driving order (see ``load_split_and_attrs``).
+            Evaluate with the same offsets.
 
     Returns:
         Dict with keys ``tasks_file`` and ``prompt_file`` (Path objects).
     """
-    from ._common import agent_artifact_paths, load_split_and_attrs
-
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     paths = agent_artifact_paths(output_dir, dataset_name, split)
 
     print(f"Loading {dataset_name} dataset (split={split})...")
     dataset, attr_to_value_to_class_idx, attrs_to_include = load_split_and_attrs(
-        dataset_name, split
+        dataset_name, split, context_offsets
     )
     print(f"  {len(dataset)} segments available.")
 

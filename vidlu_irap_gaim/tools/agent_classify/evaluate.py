@@ -22,9 +22,11 @@ same ``irap-eval`` prediction file.
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from irap_data import BH_DATASET_NAME
+
+from ._common import load_split_and_attrs, select_segment_ids
 
 
 @dataclass
@@ -83,8 +85,14 @@ def evaluate_agent_predictions(
     method_name: str = "agent",
     seed: int | None = None,
     configuration: dict[str, Any] | None = None,
+    limit: int | None = None,
+    context_offsets: Sequence[int] = (0,),
 ) -> AgentEvaluationResult:
     """Evaluates agent predictions against ground-truth labels.
+
+    The scored segments are those that the run selected (``limit``). A selected segment without
+    a prediction counts as an unusable response to every attribute, and predictions of other
+    segments are not scored.
 
     An attribute the agent gave no usable response for is scored both ways, because
     neither scoring subsumes the other (see ``vlm.scoring``):
@@ -106,6 +114,10 @@ def evaluate_agent_predictions(
             not trained on any split.
         configuration: JSON-compatible entries added to the configuration in the details of the
             prediction file, which holds ``predictions_source``.
+        limit: The ``limit`` of the run, which selects the segments to score with
+            ``select_segment_ids`` (default: the whole split).
+        context_offsets: The offsets of the frames that the agent got (see
+            ``load_split_and_attrs``). The prediction file records them as its context window.
 
     Returns:
         AgentEvaluationResult with evaluation summary.
@@ -116,7 +128,6 @@ def evaluate_agent_predictions(
     from vidlu_irap_gaim.vlm.scoring import (count_scored_and_invalid_responses,
                                              metrics_to_json_dict, print_metrics,
                                              update_both_scorings)
-    from ._common import load_split_and_attrs
     from vidlu_irap_gaim.metrics import get_irap_metrics
 
     predictions_file = Path(predictions_file)
@@ -131,9 +142,12 @@ def evaluate_agent_predictions(
 
     print(f"Loading {dataset_name} dataset (split={split})...")
     dataset, attr_to_value_to_class_idx, attrs_to_include = load_split_and_attrs(
-        dataset_name, split
+        dataset_name, split, context_offsets
     )
-    print(f"  {len(dataset)} segments in split.")
+    segment_ids = select_segment_ids(dataset.segment_ids, limit)
+    print(f"  {len(dataset)} segments in split, {len(segment_ids)} selected.")
+    if num_unselected := len(raw_predictions.keys() - set(segment_ids)):
+        print(f"  {num_unselected} predicted segments are not selected and are not scored.")
     # The training data of the agent's model is not published.
     prediction_file_spec = make_prediction_file_spec(dataset.info, ie.ModelInfo(
         method_name=method_name, training_splits=(), early_stopping_splits=(), seed=seed,
@@ -161,15 +175,10 @@ def evaluate_agent_predictions(
     num_scored_responses = 0
     num_invalid_responses = 0
 
-    print(f"Evaluating {len(dataset)} segments...")
+    print(f"Evaluating {len(segment_ids)} segments...")
     import torch
-    from tqdm import tqdm
 
-    for idx in tqdm(range(len(dataset)), desc="Evaluating"):
-        sample = dataset[idx]
-        segment_id = sample.get("segment_id", str(idx)) if hasattr(sample, "get") else str(idx)
-        target = sample.get("target") if hasattr(sample, "get") else None
-
+    for segment_id in segment_ids:
         agent_pred = raw_predictions.get(segment_id)
 
         # A segment the agent never responded to -- it produced nothing, or it reported the
@@ -213,12 +222,11 @@ def evaluate_agent_predictions(
         num_scored_responses += num_scored
         num_invalid_responses += num_invalid
 
-        if target is not None:
-            t = (target if isinstance(target, torch.Tensor)
-                 else torch.as_tensor(target)).unsqueeze(0)
-            update_both_scorings([metrics], [metrics_excluding_invalid], [predictions], t,
-                               attr_to_value_to_class_idx, attrs_order,
-                               attrs_to_include=attrs_to_include)
+        # The labels of the example's `target`, without loading its frames.
+        target = torch.as_tensor(dataset.segment_id_to_labels[segment_id]).unsqueeze(0)
+        update_both_scorings([metrics], [metrics_excluding_invalid], [predictions], target,
+                             attr_to_value_to_class_idx, attrs_order,
+                             attrs_to_include=attrs_to_include)
 
         num_completed += 1
 
@@ -242,8 +250,9 @@ def evaluate_agent_predictions(
     )
 
     print("\n=== Evaluation Metrics ===")
-    coverage = num_with_predictions / len(dataset) if len(dataset) > 0 else 0.0
-    print(f"  Coverage: {num_with_predictions}/{len(dataset)} segments ({coverage:.1%})")
+    coverage = num_with_predictions / len(segment_ids) if segment_ids else 0.0
+    print(f"  Coverage: {num_with_predictions}/{len(segment_ids)} selected segments "
+          f"({coverage:.1%})")
     print_metrics("unusable responses scored as class 0", computed_metrics)
     print_metrics("unusable responses excluded", computed_metrics_excluding_invalid)
     print(f"\n  invalid responses: {num_invalid_responses}/{num_scored_responses} "
@@ -274,11 +283,13 @@ def evaluate_agent_predictions(
     print(f"\nResults saved to {output_dir}/")
     print(f"  predictions.json: {len(all_output_predictions)} entries")
     print("  summary.json")
-    if num_with_predictions == len(dataset):
+    if len(segment_ids) < len(dataset):
+        print("  No prediction file: the run covers only part of the split.")
+    elif num_with_predictions < len(dataset):
+        print("  No prediction file: not every segment of the split has a response.")
+    else:
         prediction_file_path = write_parsed_predictions(output_dir, prediction_file_spec,
                                                         segment_to_predictions, attrs_to_include)
         print(f"  {prediction_file_path.name} (for irap-eval)")
-    else:
-        print("  No prediction file: not every segment of the split has a response.")
 
     return result

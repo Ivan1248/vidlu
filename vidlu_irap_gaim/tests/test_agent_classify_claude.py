@@ -2,22 +2,50 @@ import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from irap_data import IGNORE_LABEL_INDEX
+from irap_data.metadata import index_road_sequences
+
+from vidlu_irap_gaim.tools.agent_classify._common import select_segment_ids
 from vidlu_irap_gaim.tools.agent_classify.claude_cli import (
+    _CONTEXT_USER_TEXT,
+    _USER_TEXT,
     ClaudeUsageLimitError,
     build_claude_command,
     build_output_schema,
+    build_segment_blocks,
+    build_user_content,
+    TransientCallError,
     call_claude,
     call_log_to_predictions,
+    call_with_retries,
     check_call_result,
     compute_reset_wait_s,
     compute_schema_keys,
+    format_coded_values,
+    load_image_blocks,
     make_method_name,
     read_call_log,
-    select_segment_ids,
+    select_example_segment_ids,
 )
+from vidlu_irap_gaim.tools.agent_classify import claude_cli
+
+IMAGE = {"type": "image", "source": "x"}
+
+
+def make_road_dataset(segment_id_to_labels, attr_to_value_to_class_idx):
+    """A stand-in for an IRAPDataset whose segments are on roads "a" (segments "a0", "a1", ...)
+    and "b"."""
+    road_to_seq = {}
+    for segment_id in segment_id_to_labels:
+        road_to_seq.setdefault(segment_id[0], []).append(segment_id)
+    return SimpleNamespace(
+        segment_ids=list(segment_id_to_labels), segment_id_to_labels=segment_id_to_labels,
+        road_to_seq=road_to_seq, seq_index=index_road_sequences(road_to_seq),
+        info=SimpleNamespace(attr_to_value_to_class_idx=attr_to_value_to_class_idx))
 
 
 def test_compute_schema_keys():
@@ -59,10 +87,82 @@ def test_call_log_roundtrip(tmp_path):
 
 
 def test_make_method_name_distinguishes_runs():
-    assert (make_method_name("claude-sonnet-5-5", "full", "high")
-            == "claude-sonnet-5-5_full-frame_effort-high")
-    assert (make_method_name("claude-opus-5-5", "default", "low")
-            == "claude-opus-5-5_default-frame_effort-low")
+    assert (make_method_name("claude-sonnet-5-5", "default", "medium", (0,), 0)
+            == "Claude-Sonnet-5.5-c0-effort(medium)")
+    assert (make_method_name("claude-opus-5-5", "full", "high", (0, -1, -4), 0)
+            == "Claude-Opus-5.5-c0,-1,-4-fullres-effort(high)")
+    assert (make_method_name("claude-sonnet-5-5", "full", "low", (0,), 8)
+            == "Claude-Sonnet-5.5-c0-fullres-effort(low)-8shot")
+    with pytest.raises(ValueError):
+        make_method_name("sonnet", "full", "low", (0,), 0)
+
+
+def test_load_image_blocks_follows_the_context_ids(monkeypatch):
+    monkeypatch.setattr(claude_cli, "encode_segment_image",
+                        lambda dataset, segment_id, frame_size: ("image/png", segment_id))
+    dataset = SimpleNamespace(segment_id_to_context_ids={"a1": ("a1", "a0", None)})
+    blocks = load_image_blocks(dataset, "a1", "default")
+    assert [None if b is None else b["source"]["data"] for b in blocks] == ["a1", "a0", None]
+
+
+def test_call_with_retries_retries_only_transient_failures(monkeypatch):
+    monkeypatch.setattr(claude_cli.time, "sleep", lambda s: None)
+    outcomes = [TransientCallError("529"), subprocess.TimeoutExpired("claude", 1), "ok"]
+
+    def call():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    assert call_with_retries(call, "a call", num_attempts=3, first_wait_s=1) == "ok"
+    outcomes = [TransientCallError("529")] * 2
+    with pytest.raises(TransientCallError):
+        call_with_retries(call, "a call", num_attempts=2, first_wait_s=1)
+    outcomes = [RuntimeError("invalid response"), "ok"]
+    with pytest.raises(RuntimeError):
+        call_with_retries(call, "a call", num_attempts=3, first_wait_s=1)
+
+
+def test_select_example_segment_ids_covers_values_and_avoids_excluded_roads():
+    attr_to_value_to_class_idx = {"A": {"x": 0, "y": 1}, "B": {"u": 0, "v": 1, "w": 2}}
+    dataset = make_road_dataset({
+        "a0": [0, 0], "a1": [1, 2],
+        "b0": [0, 0], "b1": [0, 1], "b2": [1, 1], "b3": [IGNORE_LABEL_INDEX, 2],
+    }, attr_to_value_to_class_idx)
+    # b3 is unlabeled in A and road a is excluded, so b0 comes first (a tie, the earliest), then
+    # b2 adds two pairs, (A, y) and (B, v).
+    assert select_example_segment_ids(dataset, ["A", "B"], 2, {"a"}) == ["b0", "b2"]
+    # Without A, b3 is a candidate, and it adds (B, w).
+    assert select_example_segment_ids(dataset, ["B"], 3, {"a"}) == ["b0", "b1", "b3"]
+    with pytest.raises(ValueError):
+        select_example_segment_ids(dataset, ["A", "B"], 4, {"a"})
+
+
+def test_format_coded_values_skips_unlabeled_and_excluded_attributes():
+    attr_to_value_to_class_idx = {"A": {"x": 0, "y": 1}, "B": {"u": 0}, "C": {"p": 0}}
+    assert (format_coded_values([1, IGNORE_LABEL_INDEX, 0], ["A", "B"], attr_to_value_to_class_idx)
+            == "Coded values:\nA: y")
+
+
+def test_user_content_of_one_frame_is_the_image_and_the_request():
+    assert (build_user_content(build_segment_blocks([IMAGE], (0,)), [], (0,))
+            == [IMAGE, {"type": "text", "text": _USER_TEXT}])
+
+
+def test_user_content_with_context_frames_and_examples():
+    offsets = (-1, 0, 1)
+    segment_blocks = build_segment_blocks([None, IMAGE, IMAGE], offsets)
+    assert [b.get("text") for b in segment_blocks] == [
+        "1 segment back: no image.", "This segment:", None, "1 segment ahead:", None]
+    content = build_user_content(segment_blocks, [(segment_blocks, "Coded values:\nA: y")],
+                                 offsets)
+    texts = [b["text"] for b in content if b["type"] == "text"]
+    assert texts[1] == "Example 1:"
+    assert texts[5] == "Coded values:\nA: y"
+    assert texts[6] == "The road segment to classify:"
+    assert texts[-1] == _CONTEXT_USER_TEXT
+    assert sum(b["type"] == "image" for b in content) == 4
 
 
 def test_build_claude_command_passes_effort():
@@ -99,5 +199,8 @@ def test_check_call_result():
         check_call_result(ok, [{"status": "rejected", "rateLimitType": "five_hour",
                                 "resetsAt": 1792152000}], "1")
     assert error_info.value.resets_at == datetime.fromtimestamp(1792152000, timezone.utc)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as error_info:
         check_call_result({"is_error": True}, [], "1")
+    assert not isinstance(error_info.value, TransientCallError)
+    with pytest.raises(TransientCallError):
+        check_call_result({"is_error": True, "api_error_status": 529}, [], "1")
