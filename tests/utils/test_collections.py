@@ -19,3 +19,6 @@ class TestNameDict:
         nd.d = 8
         nd_copy = copy.deepcopy(nd)
         assert nd_copy == nd
+        shallow_copy = copy.copy(nd)
+        shallow_copy.e = 9
+        assert shallow_copy.a == 5 and "e" not in nd

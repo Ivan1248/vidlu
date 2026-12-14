@@ -185,10 +185,13 @@ class TestUpdatrees:
                                  initializer=ot(tps=ot(name_to_mean_std=it(offsets=(0, 0.05))))),
                      train_step=ot(mem_efficient=False))
 
+        original_train_step = vct.semisup_cons_phtps20.train_step
         conf = argtree.apply(vct.semisup_cons_phtps20)
         assert params(conf.attack_f).loss == vct.losses.crossentropy_ll
         assert params(conf.attack_f).initializer.tps.name_to_mean_std['offsets'] == (0, 0.05)
         assert not conf.train_step.mem_efficient
+        # The updated configuration is a copy.
+        assert vct.semisup_cons_phtps20.train_step is original_train_step
 
         argtree_nea = ot(argtree, nonexisting_attr=None)
         with pytest.raises(AttributeError):

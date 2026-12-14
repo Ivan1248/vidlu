@@ -77,7 +77,9 @@ class NameDict(abc.MutableMapping):
         return self.__dict__
 
     def __setstate__(self, state):
-        self.__dict__ = state
+        # A copy, so that a shallow copy (`copy.copy`), which passes the original's `__dict__`
+        # as the state, does not share the items with the original.
+        self.__dict__ = dict(state)
 
     def keys(self):
         return self.__dict__.keys()
