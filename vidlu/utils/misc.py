@@ -291,7 +291,7 @@ class Stopwatch:
     """
     __slots__ = '_time_func', 'start_time', '_prev_time', 'running'
 
-    def __init__(self, time_func=time.time):
+    def __init__(self, time_func=time.perf_counter):
         self._time_func = time_func
         self.reset()
 
