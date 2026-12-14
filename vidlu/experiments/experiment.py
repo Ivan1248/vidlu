@@ -600,12 +600,25 @@ def get_experiment_command(training_args, prefix="run.py train "):
             + (' -r best' if a.resume == "best" else ' -r'))
 
 
-def get_training_config(training_args) -> dict[str, str]:
-    """The arguments that define the training configuration: the experiment ID parts without the
-    run part (see `get_run_id`), which separates runs of the same configuration."""
+def get_method_args(training_args) -> dict[str, str]:
+    """The arguments that define the method: the experiment ID parts without the run part (see
+    `get_run_id`), which separates runs of the same method.
+
+    `pre` is not one of them, although it can change what the factory strings mean, e.g. with a
+    `functools.partial` that changes a factory's default. That way, a `pre` can make the factory
+    strings of an existing experiment mean what they meant when it was trained, after the
+    factories have changed.
+    """
     a = training_args
     return dict(data=a.data, input_adapter=a.input_adapter, model=a.model, trainer=a.trainer,
                 params=a.params or "")
+
+
+def get_checkpoint_pre(checkpoint_info) -> str | None:
+    """The `pre` argument of the training run that saved a checkpoint: that of the training
+    arguments in `checkpoint_info` (`CheckpointManager.info` after loading the checkpoint), or
+    None if they do not have one."""
+    return getattr(checkpoint_info, "pre", None)
 
 
 def get_rng_seed(seed: int | None) -> int:
@@ -648,21 +661,21 @@ def get_run_id(experiment_suffix: str | None, seed: int | None) -> str:
 
 def get_experiment_id_parts(training_args):
     a = training_args
-    return [*get_training_config(a).values(), get_run_id(a.experiment_suffix, a.seed)]
+    return [*get_method_args(a).values(), get_run_id(a.experiment_suffix, a.seed)]
 
 
 def get_method_string(training_args) -> str:
     """`<trainer>_<model>_<hash>`, where `<hash>` consists of the first 8 hexadecimal characters
-    of the SHA-256 of the training configuration (`get_training_config`).
+    of the SHA-256 of the method arguments (`get_method_args`).
 
-    The string differs between training configurations and does not depend on evaluation
-    arguments, e.g. `metrics` or `device`. It does not depend on the experiment suffix and the
-    seed either, so the runs of a configuration have the same method string.
+    The string differs between methods and does not depend on evaluation arguments, e.g.
+    `metrics` or `device`. It does not depend on the experiment suffix and the seed either, so
+    the runs of a method have the same method string.
     """
     a = training_args
-    config_values = list(get_training_config(a).values())
-    config_hash = hashlib.sha256(json.dumps(config_values).encode()).hexdigest()
-    return f"{a.trainer}_{a.model}_{config_hash[:8]}"
+    method_arg_values = list(get_method_args(a).values())
+    method_hash = hashlib.sha256(json.dumps(method_arg_values).encode()).hexdigest()
+    return f"{a.trainer}_{a.model}_{method_hash[:8]}"
 
 
 def get_experiment_path(training_args):
@@ -850,6 +863,9 @@ class TrainingExperiment:
     tracker: "MetricTracker | None" = None
     checkpoint_resumption: T.Literal["best", "last"] | None = None
     training_args: TrainingExperimentFactoryArgs | None = None  # what `from_args` was given
+    # The `pre` of the loaded checkpoint's training run (`get_checkpoint_pre`). None without a
+    # loaded checkpoint (`checkpoint_resumption`) or if the checkpoint does not record it.
+    checkpoint_pre: str | None = None
 
     @property
     def checkpoint_val_data_key(self) -> str | None:
@@ -919,7 +935,9 @@ class TrainingExperiment:
 
         experiment.attachments = eval(training_args.attach, dict(), factory_namespace)
 
+        checkpoint_pre = None
         if resuming_required:
+            checkpoint_pre = get_checkpoint_pre(cpman.info)
             trainer.load_state_dict(state)
         elif a.params is not None:
             with indent_print("\nLoading parameters..."):
@@ -928,7 +946,7 @@ class TrainingExperiment:
 
         return TrainingExperiment(**experiment.__dict__,
                                   checkpoint_resumption=checkpoint_resumption, logger=logger,
-                                  training_args=training_args)
+                                  training_args=training_args, checkpoint_pre=checkpoint_pre)
 
 
 @contextlib.contextmanager

@@ -22,18 +22,20 @@ def _split(split, dataset_name=BH):
     return SimpleNamespace(info={"dataset_name": dataset_name, "split": split})
 
 
-def _make_training_args(seed=None, params=None):
+def _make_training_args(seed=None, params=None, pre=""):
     return SimpleNamespace(data="make_data()", input_adapter="id", model="Model",
-                           trainer="trainer", params=params, experiment_suffix="a", seed=seed)
+                           trainer="trainer", params=params, experiment_suffix="a", seed=seed,
+                           pre=pre)
 
 
 def _make_experiment(checkpoint_resumption, checkpoint_val_data_key="val", training_seed=None,
-                     params=None, **data):
+                     params=None, pre="", checkpoint_pre=None, **data):
     data = data or dict(train=_split("train"), val=_split("val"), test=_split("test"))
     return SimpleNamespace(data=data, checkpoint_resumption=checkpoint_resumption,
                            checkpoint_val_data_key=checkpoint_val_data_key,
-                           training_args=_make_training_args(training_seed, params),
-                           cpman=SimpleNamespace(experiment_dir="experiment"))
+                           training_args=_make_training_args(training_seed, params, pre),
+                           cpman=SimpleNamespace(experiment_dir="experiment"),
+                           checkpoint_pre=checkpoint_pre)
 
 
 def test_the_ranking_split_of_the_best_checkpoint_is_an_early_stopping_split():
@@ -102,6 +104,17 @@ def test_the_details_hold_the_training_configuration():
     assert details["training_config"] == dict(data="make_data()", input_adapter="id",
                                               model="Model", trainer="trainer", params="",
                                               experiment_suffix="a")
+
+
+def test_the_details_hold_the_pre_of_the_model_and_of_the_checkpoint_training_run():
+    experiment = _make_experiment("last", pre="f = g", checkpoint_pre="")
+    details = make_model_info_from_experiment(experiment, BH, "m").details
+    assert (details["pre"], details["checkpoint_pre"]) == ("f = g", "")
+
+
+def test_the_initial_parameters_have_no_checkpoint_pre():
+    details = make_model_info_from_experiment(_make_experiment(None, pre="f = g"), BH, "m").details
+    assert details["pre"] == "f = g" and "checkpoint_pre" not in details
 
 
 def test_the_seed_defaults_to_the_training_seed():

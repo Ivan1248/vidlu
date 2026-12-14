@@ -12,8 +12,7 @@ import numpy as np
 import irap_evaluation as ie
 from irap_data import (BH_DATASET_NAME, VIETNAM_DATASET_NAMES, ClassVocabulary, ContextWindow,
                        load_class_vocabulary)
-from vidlu.experiments.experiment import (TrainingExperiment, get_method_string,
-                                          get_training_config)
+from vidlu.experiments.experiment import TrainingExperiment, get_method_args, get_method_string
 from vidlu.metrics import OutputKind
 from vidlu.training import get_training_data
 
@@ -175,9 +174,13 @@ def make_model_info_from_experiment(
         seed: int | None = None,
         other_training_datasets: T.Collection[str] | None = None) -> ie.ModelInfo:
     """Make the `irap_evaluation.ModelInfo` of the experiment's model as constructed, e.g. as
-    loaded by `run.py test`. Its details hold the experiment directory under 'checkpoint' and,
-    under 'training_config', the training configuration (see
-    `get_training_config`) with the experiment suffix.
+    loaded by `run.py test`. Its details hold:
+    - under 'checkpoint', the experiment directory,
+    - under 'training_config', the method arguments (see `get_method_args`) with the experiment
+      suffix,
+    - under 'pre', the `pre` argument that the model was constructed with,
+    - under 'checkpoint_pre', if a checkpoint was loaded, the `pre` argument of its training run
+      (`TrainingExperiment.checkpoint_pre`), which can differ from 'pre'.
 
     The training and early stopping splits are those of `predicted_dataset` or another build of
     it (`is_build_of`) that the loaded checkpoint was trained or selected on. A split that it was
@@ -186,7 +189,7 @@ def make_model_info_from_experiment(
 
     Args:
         predicted_dataset: The iRAP dataset that the model predicts, e.g. `"iRAP-BH"`.
-        method_name: Defaults to the method string of the training configuration (see
+        method_name: Defaults to the method string of the experiment (see
             `get_method_string`) followed by `get_checkpoint_name_suffix`, so
             that the initial parameters and the best and the last checkpoint of a run are
             different methods with differently named prediction files.
@@ -216,14 +219,16 @@ def make_model_info_from_experiment(
     early_stopping_splits = tuple(dict.fromkeys(
         split for d, split in early_stopping
         if is_build_of(d, predicted_dataset) and split not in (training_splits or ())))
-    training_config = dict(get_training_config(training_args),
+    training_config = dict(get_method_args(training_args),
                            experiment_suffix=training_args.experiment_suffix)
+    details = {"checkpoint": str(experiment.cpman.experiment_dir),
+               "training_config": training_config, "pre": training_args.pre}
+    if experiment.checkpoint_resumption is not None:
+        details["checkpoint_pre"] = experiment.checkpoint_pre
     return ie.ModelInfo(
         method_name=method_name or _get_default_method_name(experiment),
         training_splits=training_splits, early_stopping_splits=early_stopping_splits, seed=seed,
-        other_training_datasets=other_training_datasets,
-        details={"checkpoint": str(experiment.cpman.experiment_dir),
-                 "training_config": training_config})
+        other_training_datasets=other_training_datasets, details=details)
 
 
 def make_seq_enh_model_info(base_model_info: ie.ModelInfo, configuration_id: str, *,
