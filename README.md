@@ -103,7 +103,7 @@ The `train` command is chosen by running `python run.py train ...`. It creates a
 run.py train DATA INPUT_ADAPTER MODEL TRAINER [-h] [--params PARAMS] [--metrics METRICS] [-e EXPERIMENT_SUFFIX] [-s SEED] [-r [{strict,?,best,restart}]]
 ```
 
-The experiment directory is determined by `DATA`, `INPUT_ADAPTER`, `MODEL`, `TRAINER`, `--params` and the run ID `<EXPERIMENT_SUFFIX>@<SEED>` (`<EXPERIMENT_SUFFIX>` without `-s`, `_` without `-e`). Runs with different seeds are therefore stored separately, and resuming or testing a run needs its `-e` and `-s`.
+The experiment directory is determined by `DATA`, `INPUT_ADAPTER`, `MODEL`, `TRAINER`, `--params` and the run ID `<EXPERIMENT_SUFFIX>@<SEED>` (`_` without `-e`, seed 0 without `-s`). Runs with different seeds are therefore stored separately, and resuming or testing a run needs its `-e` and `-s`.
 
 There is also a `test` command that accepts almost the same arguments and can be used for standard evaluation or running a custom procedure that can optionally accept the `Experiment` instance as one of its arguments.
 

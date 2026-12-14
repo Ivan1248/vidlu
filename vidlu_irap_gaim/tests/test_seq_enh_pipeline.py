@@ -850,7 +850,7 @@ TEST_TRAINER_OVERRIDES = ",epoch_count=2,batch_size=4,eval_batch_size=4,eval_cou
 
 
 def _lstm_args_for(inputs, *, attribute=0, context_offsets=TEST_CONTEXT_OFFSETS,
-                   input_types=("feats",), trainer="irap_gaim.seq_enh_lstm_trainer", seed=None,
+                   input_types=("feats",), trainer="irap_gaim.seq_enh_lstm_trainer", seed=0,
                    trainer_overrides=TEST_TRAINER_OVERRIDES, resume=None,
                    allow_missing_positions=False):
     return make_lstm_experiment_args(

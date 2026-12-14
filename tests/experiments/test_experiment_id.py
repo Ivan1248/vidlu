@@ -6,14 +6,14 @@ from vidlu.experiments.experiment import get_experiment_id_parts, get_experiment
 
 
 @pytest.mark.parametrize("experiment_suffix,seed,run_id", [
-    ("a", 2, "a@2"), (None, 2, "_@2"), ("a", None, "a"), (None, None, "_")])
+    ("a", 2, "a@2"), (None, 2, "_@2"), ("a", 0, "a@0")])
 def test_the_run_id_is_the_suffix_and_the_seed(experiment_suffix, seed, run_id):
     assert get_run_id(experiment_suffix, seed) == run_id
 
 
 def test_a_suffix_with_the_seed_separator_is_refused():
     with pytest.raises(ValueError):
-        get_run_id("a@1", None)
+        get_run_id("a@1", 0)
 
 
 def test_the_run_id_is_the_last_experiment_id_part(training_args):

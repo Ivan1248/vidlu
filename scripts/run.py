@@ -25,7 +25,6 @@ from vidlu.experiments.experiment import (
     TrainingExperiment,
     TrainingExperimentFactoryArgs,
     get_experiment_command,
-    get_rng_seed,
     open_experiment,
     seed_rngs,
 )
@@ -156,7 +155,7 @@ def train_experiment(args, exp: TrainingExperiment):
     is_resuming = args.resume not in (None, "restart")
     (print if is_resuming else exp.logger.log)(
         "Resume command:\n\x1b[0;30;42m" + get_experiment_command(args) + "\x1b[0m")
-    (print if is_resuming else exp.logger.log)(f"RNG seed: {get_rng_seed(args.seed)}")
+    (print if is_resuming else exp.logger.log)(f"RNG seed: {args.seed}")
 
     if vud.distributed_is_enabled():
         # Every process has the same global RNG state, which the experiment and the loaded
@@ -203,7 +202,7 @@ def train_experiment(args, exp: TrainingExperiment):
         print(prof.key_averages().table(sort_by="self_cuda_time_total"))
 
     exp.cpman.remove_old_checkpoints()
-    print(f"\nRNG seed: {get_rng_seed(args.seed)}")
+    print(f"\nRNG seed: {args.seed}")
     print(f'State saved in\n{exp.cpman.last_checkpoint_path}')
 
     if dirs.cache is not None:
@@ -306,11 +305,10 @@ def add_standard_arguments(parser, func):
                         help="Evaluation on the training set.")
     parser.add_argument("--quick_eval_count", type=int, default=25,
                         help="Number of quick evaluations (on val_quick) per training run.")
-    parser.add_argument("-s", "--seed", type=int, default=None,
+    parser.add_argument("-s", "--seed", type=int, default=0,
                         help="Training seed, which is part of the experiment ID as"
                              + " '<experiment_suffix>@<seed>', so `test` needs the seed of the"
-                             + " training run. Without it, the experiment ID has no seed and the"
-                             + " RNGs are seeded with 0.")
+                             + " training run.")
     parser.add_argument("--deterministic", action='store_true',
                         help="Usage of deterministic operations.")
     parser.add_argument("--factory_version", type=int, default=2)

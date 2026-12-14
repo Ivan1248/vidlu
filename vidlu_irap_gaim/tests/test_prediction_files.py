@@ -22,13 +22,13 @@ def _split(split, dataset_name=BH):
     return SimpleNamespace(info={"dataset_name": dataset_name, "split": split})
 
 
-def _make_training_args(seed=None, params=None, pre=""):
+def _make_training_args(seed=0, params=None, pre=""):
     return SimpleNamespace(data="make_data()", input_adapter="id", model="Model",
                            trainer="trainer", params=params, experiment_suffix="a", seed=seed,
                            pre=pre)
 
 
-def _make_experiment(checkpoint_resumption, checkpoint_val_data_key="val", training_seed=None,
+def _make_experiment(checkpoint_resumption, checkpoint_val_data_key="val", training_seed=0,
                      params=None, pre="", checkpoint_pre=None, **data):
     data = data or dict(train=_split("train"), val=_split("val"), test=_split("test"))
     return SimpleNamespace(data=data, checkpoint_resumption=checkpoint_resumption,

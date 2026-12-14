@@ -55,7 +55,7 @@ class TrainingExperimentFactoryArgs:
     factory_version: int
     distributed: bool | None
     main_metrics: str = ""
-    seed: int | None = None  # the training seed, part of the experiment ID if not None
+    seed: int = 0  # the training seed, part of the experiment ID
 
 
 # Component factories (or factory wrappers) ########################################################
@@ -596,7 +596,7 @@ def get_experiment_command(training_args, prefix="run.py train "):
             + (f' --main_metrics "{a.main_metrics}"' if a.main_metrics else '')
             + (f' --tracker {a.tracker}' if a.tracker else '')
             + f' -e {a.experiment_suffix or NO_EXPERIMENT_SUFFIX}'
-            + ('' if a.seed is None else f' -s {a.seed}')
+            + f' -s {a.seed}'
             + (' -r best' if a.resume == "best" else ' -r'))
 
 
@@ -621,32 +621,22 @@ def get_checkpoint_pre(checkpoint_info) -> str | None:
     return getattr(checkpoint_info, "pre", None)
 
 
-def get_rng_seed(seed: int | None) -> int:
-    """The seed of the RNGs: the training seed, or 0 without one.
-
-    The training seed stays None without one, since it is part of the experiment ID (see
-    `get_run_id`).
-    """
-    return 0 if seed is None else seed
-
-
-def seed_rngs(seed: int | None) -> None:
-    """Seeds the RNGs of Python, NumPy and PyTorch with `get_rng_seed(seed)`, the state that an
-    experiment with the training seed `seed` is created from."""
+def seed_rngs(seed: int) -> None:
+    """Seeds the RNGs of Python, NumPy and PyTorch with `seed`, the state that an experiment with
+    the training seed `seed` is created from."""
     # https://discuss.pytorch.org/t/difference-between-torch-manual-seed-and-torch-cuda-manual-seed/13848/7
-    rng_seed = get_rng_seed(seed)
-    os.environ['PYTHONHASHSEED'] = str(rng_seed)
+    os.environ['PYTHONHASHSEED'] = str(seed)
     for seed_rng in [torch.manual_seed, np.random.seed, random.seed]:
-        seed_rng(rng_seed)
+        seed_rng(seed)
 
 
 RUN_ID_SEED_SEPARATOR = "@"
 NO_EXPERIMENT_SUFFIX = "_"  # the suffix in the experiment ID and command if there is none
 
 
-def get_run_id(experiment_suffix: str | None, seed: int | None) -> str:
-    """The last experiment ID part: `<suffix>@<seed>`, or `<suffix>` without a seed, with
-    `NO_EXPERIMENT_SUFFIX` for no suffix.
+def get_run_id(experiment_suffix: str | None, seed: int) -> str:
+    """The last experiment ID part: `<suffix>@<seed>`, with `NO_EXPERIMENT_SUFFIX` for no
+    suffix.
 
     Raises:
         ValueError: If `experiment_suffix` contains `RUN_ID_SEED_SEPARATOR`, which would make the
@@ -656,7 +646,7 @@ def get_run_id(experiment_suffix: str | None, seed: int | None) -> str:
     if RUN_ID_SEED_SEPARATOR in suffix:
         raise ValueError(f"The experiment suffix {suffix!r} must not contain"
                          f" {RUN_ID_SEED_SEPARATOR!r}, which separates it from the seed.")
-    return suffix if seed is None else f"{suffix}{RUN_ID_SEED_SEPARATOR}{seed}"
+    return f"{suffix}{RUN_ID_SEED_SEPARATOR}{seed}"
 
 
 def get_experiment_id_parts(training_args):

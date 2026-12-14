@@ -301,7 +301,7 @@ LSTM_METRICS = "irap_gaim.get_irap_attribute_metrics(data.train.info.class_count
 def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_offsets,
                               allow_missing_positions: bool, lstm_options: LSTMOptions,
                               trainer_str: str, main_metrics_str: str, resume, tracker, device,
-                              seed: int | None):
+                              seed: int):
     """Constructs experiment factory arguments for a single-attribute LSTM training run, with
     the metrics `LSTM_METRICS`.
 
@@ -344,7 +344,7 @@ def make_lstm_experiment_args(*, output_dir, attribute, metadata_dir, context_of
 
 def make_configured_lstm_experiment_args(
         configuration: SeqEnhConfiguration, attribute: int, attribute_name: str, *, output_dir,
-        metadata_dir, main_metrics_str: str, resume, tracker, device, seed: int | None):
+        metadata_dir, main_metrics_str: str, resume, tracker, device, seed: int):
     """Returns `make_lstm_experiment_args` with the window, the model and the trainer of the
     attribute in `configuration`, which `train_seq_enh` trains and `write_seq_enh_predictions`
     loads.
