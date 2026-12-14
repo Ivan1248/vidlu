@@ -5,8 +5,10 @@ logging steps (`vidlu.experiments.tracking.update_wandb_run_summary`):
   `<split>_best/<metric>` and `<split>_last/<metric>`, the keys of evaluations of a loaded
   checkpoint (`vidlu.experiments.tracking.get_checkpoint_evaluation_split_name`);
 - the averages of the summaries of sequential enhancement (`seq.pipeline.train_seq_enh`), under
-  `seq_enh/<configuration ID>/<split>/<metric>`, and those of the base model on the same
-  segments under `seq_enh/<configuration ID>/base_on_seq_enh_segments/<split>/<metric>`.
+  `seq_enh/<configuration ID>/<split>/<metric>` for the best checkpoints of the LSTMs and
+  `seq_enh/<configuration ID>_last/<split>/<metric>` for the last ones
+  (`seq.pipeline.get_lstm_checkpoint_suffix`), and those of the base model on the same segments
+  under `seq_enh/<configuration ID>/base_on_seq_enh_segments/<split>/<metric>`.
 
 Usage:
     python -m vidlu_irap_gaim.tools.wandb_results <experiment directory> --base_results <JSON> --dry_run
@@ -20,7 +22,7 @@ from pathlib import Path
 from vidlu.experiments.tracking import (get_checkpoint_evaluation_split_name, get_wandb_run_path,
                                         to_summary_items, update_wandb_run_summary)
 
-from vidlu_irap_gaim.seq.pipeline import get_seq_enh_output_dir
+from vidlu_irap_gaim.seq.pipeline import get_lstm_checkpoint_suffix, get_seq_enh_output_dir
 
 SEQ_ENH_KEY_PREFIX = "seq_enh"
 
@@ -42,13 +44,18 @@ def get_base_split_to_metrics(
 
 
 def get_seq_enh_split_to_metrics(summary: T.Mapping[str, T.Any], configuration_id: str) -> dict:
-    """Maps `seq_enh/<configuration_id>/<split>` to the averages of sequential enhancement, and
-    `seq_enh/<configuration_id>/base_on_seq_enh_segments/<split>` to those of the base model on
-    the same segments, from a summary of `train_seq_enh`."""
+    """Maps `seq_enh/<configuration_id>/<split>` to the averages of sequential enhancement with
+    the best checkpoints of the LSTMs, `seq_enh/<configuration_id>_last/<split>` to those with
+    the last ones, and `seq_enh/<configuration_id>/base_on_seq_enh_segments/<split>` to those of
+    the base model on the same segments, from a summary of `train_seq_enh`. Summaries written
+    before the last checkpoints were evaluated have no averages of them."""
     prefix = f"{SEQ_ENH_KEY_PREFIX}/{configuration_id}"
+    last_prefix = prefix + get_lstm_checkpoint_suffix("last")
     split_to_metrics = {}
     for split, averages in summary["averages"].items():
         split_to_metrics[f"{prefix}/{split}"] = averages["seq_enh"]
+        if "seq_enh_last" in averages:
+            split_to_metrics[f"{last_prefix}/{split}"] = averages["seq_enh_last"]
         split_to_metrics[f"{prefix}/base_on_seq_enh_segments/{split}"] = averages["base"]
     return split_to_metrics
 

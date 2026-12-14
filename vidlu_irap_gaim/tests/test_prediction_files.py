@@ -5,12 +5,13 @@ import json
 from types import SimpleNamespace
 
 import irap_evaluation as ie
+import numpy as np
 import pytest
 from irap_data import ContextWindow
 
 from vidlu.experiments.experiment import get_method_string
 from vidlu_irap_gaim.prediction_files import (make_model_info_from_experiment,
-                                              make_prediction_file_spec)
+                                              make_prediction_file_spec, write_predictions)
 
 
 BH = "iRAP-BH"
@@ -120,7 +121,7 @@ def _make_dataset_info(metadata_dir, context_window):
     (metadata_dir / "attribute_metadata.json").write_text(json.dumps(attribute_metadata),
                                                           encoding="utf-8")
     return dict(dataset_name="iRAP-Vietnam-2026-11-26", split="val", context_window=context_window,
-                metadata_dir=str(metadata_dir))
+                metadata_dir=str(metadata_dir), attr_to_value_to_class_idx={"A": {"a": 0, "b": 1}})
 
 
 _MODEL_INFO = ie.ModelInfo("m", training_splits=("train",), early_stopping_splits=("val",),
@@ -141,6 +142,38 @@ def test_a_model_that_accepts_missing_context_needs_only_the_frame_of_the_segmen
     assert header.context_offsets == (0,)
     assert header.in_split_offsets == ()
     assert header.model.details["optional_context_offsets"] == [-1, -4]
+
+
+def test_the_predictions_are_of_the_attributes_of_the_dataset_not_of_the_metadata(tmp_path):
+    # The original iRAP-BH build and iRAP-Vietnam list more attributes in their metadata than
+    # their datasets and the heads of the models trained on them have.
+    info = _make_dataset_info(tmp_path, ContextWindow.required((0,)))
+    attribute_metadata = {"attribute_to_idx": {"Speed limit": 0, "A": 1},
+                          "attribute_value_to_irap_number": {"Speed limit": {"x": 1, "y": 2},
+                                                             "A": {"a": 1, "b": 2}}}
+    (tmp_path / "attribute_metadata.json").write_text(json.dumps(attribute_metadata),
+                                                      encoding="utf-8")
+    spec = make_prediction_file_spec(info, _MODEL_INFO)
+    assert spec.vocabulary.attribute_names == ("A",)
+    path = write_predictions(tmp_path / "out", spec, ["s1", "s2"],
+                             [np.array([[2.0, 0.0], [0.0, 2.0]])], "logits")
+    assert ie.read_predictions(path).attributes == ("A",)
+
+
+def test_the_versions_of_the_datasets_of_the_file_are_recorded(tmp_path):
+    vietnam_info = _make_dataset_info(tmp_path, ContextWindow.required((0,)))
+    bh_info = dict(vietnam_info, dataset_name=BH)
+    pretrained_on_bh = ie.ModelInfo("m", training_splits=("train",), early_stopping_splits=(),
+                                    other_training_datasets=("LVD-1689M", BH))
+
+    def get_details(info, model_info):
+        return make_prediction_file_spec(info, model_info).header.model.details
+
+    # As the predicted dataset and as an other training dataset.
+    assert get_details(bh_info, _MODEL_INFO)["dataset_versions"] == {BH: "FPZ"}
+    assert get_details(vietnam_info, pretrained_on_bh)["dataset_versions"] == {BH: "FPZ"}
+    # No dataset with versions is involved.
+    assert "dataset_versions" not in get_details(vietnam_info, _MODEL_INFO)
 
 
 def test_a_given_window_replaces_that_of_the_dataset(tmp_path):

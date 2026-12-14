@@ -8,10 +8,11 @@ import torch
 
 from irap_data import (BH_DATASET_NAME, ContextWindow, Dataset, IGNORE_LABEL_INDEX,
                        get_default_dataset_dir, get_segment_ids_around, get_split_group,
-                       get_split_group_segment_ids, load_attribute_metadata)
+                       get_split_group_segment_ids)
 from irap_data.metadata import compute_segment_context_ids, index_road_sequences
 
-from .feats import get_segment_output_dirs, pack_features, read_attribute_slices
+from .feats import (get_segment_output_dirs, pack_features, read_attribute_slices,
+                    read_output_attributes)
 from .missing_positions import gather_rows_with_missing_positions
 
 # The base-model outputs that a sequence can carry.
@@ -264,7 +265,7 @@ def _load_seq_enh_inputs(output_dir: str | Path, attribute: int | str,
         raise ValueError(f"Unknown input_types {unknown}; known: {list(INPUT_TYPES)}.")
     output_dirs = get_segment_output_dirs(output_dir)
     road_to_seq = _load_json(metadata_dir / "road_id_to_segment_id_sequence.json")
-    ordered_attrs, _ = load_attribute_metadata(metadata_dir)
+    ordered_attrs = read_output_attributes(output_dir)
     attribute_index = resolve_attribute_index(attribute, ordered_attrs)
     # The same indexing as for the evaluation sets of irap-eval.
     seq_index = index_road_sequences(road_to_seq)
@@ -278,9 +279,9 @@ def _load_seq_enh_inputs(output_dir: str | Path, attribute: int | str,
     if not len(attribute_slices) == label_store.dim == len(ordered_attrs):
         raise RuntimeError(
             f"The outputs in {Path(output_dir)} have logits of {len(attribute_slices)}"
-            f" attributes and targets of {label_store.dim}, but the metadata in {metadata_dir}"
-            f" has {len(ordered_attrs)} attributes. The outputs were extracted from a model or"
-            f" a dataset built for different attribute metadata.")
+            f" attributes and targets of {label_store.dim}, but {len(ordered_attrs)} attributes"
+            f" are recorded with them. The outputs were extracted from a model or a dataset"
+            f" with other attributes.")
     columns = slice(*attribute_slices[attribute_index])
     class_count = columns.stop - columns.start
 
@@ -487,15 +488,16 @@ def make_seq_enh_data(
 
     Args:
         output_dir: Directory of the base model's per-segment outputs and targets, as
-            `extract_features` writes them to `get_segment_output_dirs(output_dir)`.
-        attribute: Attribute index (int) or attribute name (str).
+            `extract_features` writes them to `get_segment_output_dirs(output_dir)`, and of the
+            attributes of its heads (`write_output_attributes`).
+        attribute: Attribute index (int) in the recorded attributes, or attribute name (str).
         context_offsets: Offsets, in segments along the road, of the smoothing window
             around the classified segment. Must contain 0 and be strictly increasing.
             Defaults to a symmetric window of radius 10. Unrelated to the frame context
             the base model itself sees: features are per segment.
-        metadata_dir: Explicit path to metadata directory, for the splits, the road
-            sequences and the attribute names. Defaults to the directory of iRAP-BH, so it
-            must be given for other datasets.
+        metadata_dir: Explicit path to metadata directory, for the splits and the road
+            sequences. Defaults to the directory of iRAP-BH, so it must be given for other
+            datasets.
         input_types: Input modalities to load, any of `INPUT_TYPES`.
             More than one makes each example's `data` a mapping keyed by input type, and a
             single one yields a bare tensor.

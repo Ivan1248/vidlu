@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 import irap_evaluation as ie
-from irap_data import (VIETNAM_DATASET_NAMES, ClassVocabulary, ContextWindow,
+from irap_data import (BH_DATASET_NAME, VIETNAM_DATASET_NAMES, ClassVocabulary, ContextWindow,
                        load_class_vocabulary)
 from vidlu.experiments.experiment import (TrainingExperiment, get_method_string,
                                           get_training_config)
@@ -47,7 +47,7 @@ class PredictionFileSpec:
     """What a prediction file of a dataset split holds besides the predictions."""
 
     header: ie.PredictionHeader
-    vocabulary: ClassVocabulary  # all attributes of the dataset, in its order
+    vocabulary: ClassVocabulary  # the attributes of the dataset, in its order
 
 
 def is_irap_dataset(dataset_info: T.Mapping[str, T.Any]) -> bool:
@@ -55,15 +55,28 @@ def is_irap_dataset(dataset_info: T.Mapping[str, T.Any]) -> bool:
     return dataset_info.get("dataset_name") is not None
 
 
+#: The versions of the datasets that `irap_data` names alike, by dataset name, that the files
+#: describe. iRAP-BH: the FPZ version, the only one in use. The files of models of its original
+#: version, that of Kačan et al., have "FER".
+DATASET_VERSIONS = {BH_DATASET_NAME: "FPZ"}
+
+
 def make_prediction_file_spec(dataset_info: T.Mapping[str, T.Any],
                               model_info: ie.ModelInfo, *,
-                              context_window: ContextWindow | None = None) -> PredictionFileSpec:
+                              context_window: ContextWindow | None = None
+                              ) -> PredictionFileSpec:
     """Builds the spec of a prediction file for a dataset split.
 
     The header has the required offsets of the context window as its context offsets, in the
     order of the window, and the in-split offsets in ascending order. The optional offsets, for
     which `irap_evaluation.PredictionHeader` has no field, are added to the model details under
     'optional_context_offsets' if there are any.
+
+    The vocabulary has the attributes of the dataset (`attr_to_value_to_class_idx`), the heads
+    of a model trained on it, which may be fewer than those of its `attribute_metadata.json`.
+
+    The versions (`DATASET_VERSIONS`) of the predicted dataset and the model's other training
+    datasets are added to the model details under 'dataset_versions' if there are any.
 
     Args:
         dataset_info: The `info` of an `irap_data.IRAPDataset` split of a known release.
@@ -82,6 +95,10 @@ def make_prediction_file_spec(dataset_info: T.Mapping[str, T.Any],
     if context_window is None:
         context_window = dataset_info["context_window"]
     details = {"commit": _get_code_commit(), **(model_info.details or {})}
+    dataset_names = {dataset_info["dataset_name"], *(model_info.other_training_datasets or ())}
+    if versions := {name: version for name, version in DATASET_VERSIONS.items()
+                    if name in dataset_names}:
+        details["dataset_versions"] = versions
     if context_window.has_optional_offsets:
         details["optional_context_offsets"] = list(context_window.optional_offsets)
     header = ie.PredictionHeader(
@@ -89,7 +106,9 @@ def make_prediction_file_spec(dataset_info: T.Mapping[str, T.Any],
         model=dc.replace(model_info, details=details),
         context_offsets=context_window.required_offsets,
         in_split_offsets=tuple(sorted(context_window.in_split_offsets)))
-    return PredictionFileSpec(header, load_class_vocabulary(dataset_info["metadata_dir"]))
+    vocabulary = load_class_vocabulary(dataset_info["metadata_dir"]).restrict_to_attributes(
+        dataset_info["attr_to_value_to_class_idx"])
+    return PredictionFileSpec(header, vocabulary)
 
 
 #: (dataset name, split name): a split of a known iRAP release.

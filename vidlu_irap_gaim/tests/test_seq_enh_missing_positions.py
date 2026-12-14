@@ -242,8 +242,8 @@ def test_lstm_experiment_with_missing_positions_end_to_end(tmp_path):
     result = _train_lstm_experiment(args, dirs)
     # Every val segment, not only the 6 with a complete window.
     assert result.split_to_segment_ids["val"] == tuple(inputs.segment_ids[40:50])
-    assert result.split_to_metrics["val"]["n"] == 10
-    assert np.isfinite(result.split_to_metrics["val"]["MCC"])
+    assert result.best.split_to_metrics["val"]["n"] == 10
+    assert np.isfinite(result.best.split_to_metrics["val"]["MCC"])
 
 
 def test_prediction_files_of_sequential_enhancement_with_missing_positions(tmp_path,

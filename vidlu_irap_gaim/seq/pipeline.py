@@ -24,12 +24,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from irap_data import (IGNORE_LABEL_INDEX, ContextWindow, is_unlabeled_split,
-                       load_attribute_metadata)
+from irap_data import IGNORE_LABEL_INDEX, ContextWindow, is_unlabeled_split
 
 import vidlu.modules.utils as vmu
 from vidlu.metrics import mean_over_defined_attributes
-from vidlu.training.checkpoint_manager import get_checkpoint_index
+from vidlu.training.checkpoint_manager import WhichCheckpointArg, get_checkpoint_index
 from vidlu.utils.path import create_file_atomic
 
 from ..metrics import (IRAP_MAIN_METRIC, compute_irap_attribute_metrics,
@@ -39,7 +38,8 @@ from .dataset import (PackedSegmentArray, check_split_groups_have_outputs, load_
                       make_seq_enh_prediction_data, make_smoothing_window,
                       resolve_attribute_index)
 from .feats import (SegmentOutputDirs, extract_features, get_segment_output_dirs,
-                    iter_prepared_model_inputs, pack_features, read_attribute_slices)
+                    iter_prepared_model_inputs, pack_features, read_attribute_slices,
+                    write_data_output_attributes)
 
 # Part of the cache key, so that an output directory of another layout is not reused. Version 2:
 # the outputs include the targets, and the logits are float32.
@@ -181,9 +181,10 @@ def check_output_datasets_cover_split_groups(output_datasets: T.Mapping) -> None
 def check_output_datasets_cover_base_datasets(output_datasets: T.Mapping,
                                               base_datasets: T.Mapping) -> None:
     """Checks that each split of the base data that the output data also has is contained in
-    it, with the same class counts, context window (which includes whether frames may be
-    missing) and metadata directory, so that the base model gets the inputs it was trained on
-    and every segment it was trained or evaluated on gets outputs.
+    it, with the same attributes and classes, context window (which includes whether frames may
+    be missing) and metadata directory, so that the base model gets the inputs it was trained on,
+    the saved targets are of its heads, and every segment it was trained or evaluated on gets
+    outputs.
 
     Raises:
         ValueError: If a common split differs in these, or if no split is common.
@@ -194,7 +195,8 @@ def check_output_datasets_cover_base_datasets(output_datasets: T.Mapping,
                          f" is a split of the base experiment ({list(base_datasets)}).")
     for name in common_names:
         base_info, output_info = base_datasets[name].info, output_datasets[name].info
-        for key in ("class_counts", "context_window", "metadata_dir"):
+        for key in ("class_counts", "attr_to_value_to_class_idx", "context_window",
+                    "metadata_dir"):
             if _to_tuple_if_list(base_info[key]) != _to_tuple_if_list(output_info[key]):
                 raise ValueError(
                     f"The split {name!r} of the output data has {key}={output_info[key]!r},"
@@ -227,7 +229,8 @@ def extract_seq_enh_outputs(exp, *, output_data: str | None = None, feat_dtype: 
         dirs: Directory paths configuration namespace.
 
     Returns:
-        The cache directory, whose outputs are in `get_segment_output_dirs` of it.
+        The cache directory, whose outputs are in `get_segment_output_dirs` of it, with the
+        attributes of the base model's heads (`write_data_output_attributes`).
     """
     if dirs is None:
         import dirs  # scripts/dirs.py, importable when running through scripts/run.py
@@ -245,10 +248,22 @@ def extract_seq_enh_outputs(exp, *, output_data: str | None = None, feat_dtype: 
         stats = extract_features(exp.trainer, dataset, output_dirs, feat_dtype=feat_dtype,
                                  desc=f"Extracting outputs ({name})")
         print(f"  {name}: {stats['saved']} segments extracted, {stats['skipped']} cached.")
+    # After the extraction, so that the class counts are checked against the extracted heads.
+    write_data_output_attributes(cache_dir, get_base_info(exp))
     # Packed once here rather than lazily per attribute, so the cost is paid once and visibly.
     for directory in output_dirs.directories:
         pack_features(directory)
     return cache_dir
+
+
+def get_base_info(exp) -> T.Mapping:
+    """Returns the `info` of a dataset of the base experiment `exp`, with the attributes of the
+    base model's heads (`attr_to_value_to_class_idx`), which all its datasets share.
+
+    Individual keys are read from it, since converting the whole (lazy) info mapping could force
+    evaluation of unrelated expensive entries.
+    """
+    return next(iter(exp.data.values())).info
 
 
 # LSTM experiments #################################################################################
@@ -348,20 +363,39 @@ def make_configured_lstm_experiment_args(
         resume=resume, tracker=tracker, device=device, seed=seed)
 
 
+def get_lstm_resume(lstm_checkpoint: WhichCheckpointArg) -> str:
+    """The `resume` of the experiment arguments that loads `lstm_checkpoint` of a trained LSTM:
+    the checkpoint with the best validation main metric, or that of the last epoch."""
+    return {"best": "best", "last": "strict"}[lstm_checkpoint]
+
+
 @dc.dataclass(frozen=True)
-class LSTMExperimentResult:
-    """The evaluation of the best checkpoint of an attribute's LSTM experiment.
+class CheckpointEvaluation:
+    """The evaluation of a checkpoint of an LSTM experiment.
 
     Attributes:
-        checkpoint_name: The checkpoint with the best validation main metric.
+        checkpoint_name: The name of the checkpoint directory.
         split_to_metrics: Split name -> metric name -> value, for the evaluation splits.
+    """
+
+    checkpoint_name: str
+    split_to_metrics: T.Mapping[str, T.Mapping[str, float]]
+
+
+@dc.dataclass(frozen=True)
+class LSTMExperimentResult:
+    """The evaluation of an attribute's LSTM experiment.
+
+    Attributes:
+        best: The evaluation of the checkpoint with the best validation main metric.
+        last: The evaluation of the checkpoint of the last epoch.
         split_to_segment_ids: Split name -> the classified segments, in example order.
         per_epoch: The evaluation of the checkpoint of every evaluated epoch (see
             `get_per_epoch_metrics`), or None if the experiment did not keep them.
     """
 
-    checkpoint_name: str
-    split_to_metrics: T.Mapping[str, T.Mapping[str, float]]
+    best: CheckpointEvaluation
+    last: CheckpointEvaluation
     split_to_segment_ids: T.Mapping[str, tuple[str, ...]]
     per_epoch: list[dict] | None = None
 
@@ -402,7 +436,8 @@ def get_per_epoch_metrics(lstm_exp, split_to_dataset: T.Mapping, metric_names) -
         training.
 
     Raises:
-        RuntimeError: If the written evaluations are not those of the experiment's checkpoints.
+        RuntimeError: If the written evaluations are not those of the experiment's checkpoints,
+            or lack a split of `split_to_dataset` or a metric of `metric_names`.
     """
     cpman, trainer = lstm_exp.cpman, lstm_exp.trainer
     path = cpman.experiment_dir / PER_EPOCH_METRICS_FILE_NAME
@@ -411,6 +446,13 @@ def get_per_epoch_metrics(lstm_exp, split_to_dataset: T.Mapping, metric_names) -
         if not_evaluated := set(cpman.saved) - {e["checkpoint"] for e in per_epoch}:
             raise RuntimeError(f"{path} does not have the checkpoints {sorted(not_evaluated)}"
                                f" of the experiment. It may be from an earlier training.")
+        for entry in per_epoch:
+            if missing := [f"{split}/{name}" for split in split_to_dataset for name in metric_names
+                           if name not in entry["splits"].get(split, {})]:
+                raise RuntimeError(
+                    f"{path} does not have the metrics {missing} of the checkpoint"
+                    f" {entry['checkpoint']}. It may be from an earlier version of the metrics."
+                    f" Delete it to evaluate the best and the last checkpoint again.")
         return per_epoch
     # A checkpoint is saved at each evaluated epoch, with consecutive indices from 0, so a gap
     # means that checkpoints were deleted.
@@ -439,10 +481,43 @@ def select_epoch_on_test(per_epoch: T.Sequence[T.Mapping]) -> T.Mapping:
     return max(per_epoch, key=lambda entry: entry["splits"]["test"]["mF1"])
 
 
+def evaluate_lstm_checkpoint(lstm_exp, checkpoint_kind: WhichCheckpointArg,
+                             split_to_dataset: T.Mapping, metric_names,
+                             per_epoch: T.Sequence[T.Mapping] | None) -> CheckpointEvaluation:
+    """Returns the evaluation of the best or the last checkpoint of a trained LSTM experiment.
+
+    It is taken from the entry of the checkpoint in `per_epoch`. Without `per_epoch`, the
+    checkpoint is loaded into the trainer and evaluated.
+
+    Args:
+        lstm_exp: The LSTM experiment, with its checkpoints.
+        checkpoint_kind: 'best' for the checkpoint with the best validation main metric, 'last'
+            for that of the last epoch.
+        split_to_dataset, metric_names: The splits and the metrics of the evaluation.
+        per_epoch: The evaluations of `get_per_epoch_metrics`, or None.
+    """
+    cpman = lstm_exp.cpman
+    checkpoint_path, load = ((cpman.best_checkpoint_path, cpman.load_best)
+                             if checkpoint_kind == "best"
+                             else (cpman.last_checkpoint_path, cpman.load_last))
+    checkpoint_name = checkpoint_path.name
+    if per_epoch is None:
+        print(f"Evaluating the {checkpoint_kind} checkpoint, {checkpoint_name}.")
+        state, _, _ = load()
+        lstm_exp.trainer.load_state_dict(state)
+        split_to_metrics = evaluate_on_datasets(lstm_exp.trainer, split_to_dataset, metric_names)
+    else:
+        [entry] = [e for e in per_epoch if e["checkpoint"] == checkpoint_name]
+        split_to_metrics = {split: {name: entry["splits"][split][name] for name in metric_names}
+                            for split in split_to_dataset}
+    return CheckpointEvaluation(checkpoint_name, to_json_value(split_to_metrics))
+
+
 def _train_lstm_experiment(args, dirs) -> LSTMExperimentResult:
-    """Builds and trains one LSTM experiment, and evaluates its best checkpoint on the
-    validation and test splits, and the checkpoint of every evaluated epoch
-    (`get_per_epoch_metrics`). A finished experiment is only evaluated."""
+    """Builds and trains one LSTM experiment, and evaluates the checkpoint of every evaluated
+    epoch (`get_per_epoch_metrics`) and the best and the last checkpoint
+    (`evaluate_lstm_checkpoint`) on the validation and test splits. A finished experiment is
+    only evaluated."""
     from vidlu.experiments.experiment import get_experiment_command, open_experiment, seed_rngs
     from vidlu.training import get_training_data
 
@@ -460,21 +535,18 @@ def _train_lstm_experiment(args, dirs) -> LSTMExperimentResult:
         metric_names = (*get_irap_attribute_metric_names(), "n")
         split_to_dataset = get_evaluation_datasets(lstm_exp.data)
         per_epoch = get_per_epoch_metrics(lstm_exp, split_to_dataset, metric_names)
-
-        # Training ends on whichever epoch came last. The reported numbers are those of the
-        # checkpoint with the best validation main metric.
-        checkpoint_state, _, _ = lstm_exp.cpman.load_best()
-        lstm_exp.trainer.load_state_dict(checkpoint_state)
-        checkpoint_name = lstm_exp.cpman.best_checkpoint_path.name
-        print(f"Evaluating the best checkpoint, {checkpoint_name}.")
-
-        split_to_metrics = evaluate_on_datasets(lstm_exp.trainer, split_to_dataset, metric_names)
+        best = evaluate_lstm_checkpoint(lstm_exp, "best", split_to_dataset, metric_names,
+                                        per_epoch)
+        # Without `per_epoch`, a checkpoint is evaluated anew, so the best one is not twice.
+        last = (best if lstm_exp.cpman.last_checkpoint_path == lstm_exp.cpman.best_checkpoint_path
+                else evaluate_lstm_checkpoint(lstm_exp, "last", split_to_dataset, metric_names,
+                                              per_epoch))
         split_to_segment_ids = {name: tuple(ds.info.segment_ids)
                                 for name, ds in split_to_dataset.items()}
+        # After the evaluation, which may load the best and the last checkpoint.
         lstm_exp.cpman.remove_old_checkpoints(n_recent_kept=1)
-    return LSTMExperimentResult(
-        checkpoint_name=checkpoint_name, split_to_metrics=split_to_metrics,
-        split_to_segment_ids=split_to_segment_ids, per_epoch=per_epoch)
+    return LSTMExperimentResult(best=best, last=last, split_to_segment_ids=split_to_segment_ids,
+                                per_epoch=per_epoch)
 
 
 # Attributes #######################################################################################
@@ -603,6 +675,17 @@ def get_seq_enh_configuration_id(configuration: SeqEnhConfiguration,
     return f"{configuration.name}_{hashlib.sha256(content.encode()).hexdigest()[:8]}"
 
 
+def get_lstm_checkpoint_suffix(lstm_checkpoint: WhichCheckpointArg) -> str:
+    """Returns the suffix of a configuration ID (`get_seq_enh_configuration_id`) that names the
+    checkpoint of the LSTMs: '' for the best and '_last' for the last.
+
+    The method name of a base model marks its checkpoint the other way
+    (`prediction_files.get_checkpoint_name_suffix`). Here the best checkpoint has no suffix, so
+    that a configuration ID without a suffix names the same LSTMs in all prediction files.
+    """
+    return {"best": "", "last": "_last"}[lstm_checkpoint]
+
+
 def get_seq_enh_output_dir(base_experiment_dir, base_checkpoint_name: str) -> Path:
     """Returns the directory of the summaries and prediction files of the sequential enhancement of
     a base checkpoint: `<base experiment directory>/seq_enh_<checkpoint>`."""
@@ -641,19 +724,20 @@ def _get_configured_attributes(exp, configuration: SeqEnhConfiguration
     the indices of the attributes that the base model is evaluated on and of those that the
     configuration enhances among them.
 
+    The attribute names are those of the data (`get_base_info`), which are the base model's
+    heads, not all attributes of the metadata.
+
     Raises:
         RuntimeError: If the base data has no `metadata_dir` in its `info`.
         ValueError: If the configuration enhances none of the evaluated attributes.
     """
-    # Read individual info keys only: converting the whole (lazy) info mapping could
-    # force evaluation of unrelated expensive entries.
-    base_info = next(iter(exp.data.values())).info
+    base_info = get_base_info(exp)
     metadata_dir = base_info.get("metadata_dir")
     if metadata_dir is None:
         raise RuntimeError(
             "The base dataset does not expose metadata_dir on info; expected it from"
             " irap_data.IRAPDataset.")
-    ordered_attrs, _ = load_attribute_metadata(Path(metadata_dir))
+    ordered_attrs = list(base_info["attr_to_value_to_class_idx"])
     evaluated = get_evaluated_attribute_indices(base_info)
     configured = get_configured_attribute_indices(configuration, evaluated, ordered_attrs)
     if len(configured) == 0:
@@ -669,12 +753,14 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
     """Executes the complete sequential enhancement pipeline over a trained base classifier.
 
     Extracts and caches the per-segment outputs of the base model (`extract_seq_enh_outputs`),
-    trains a `GeneralLSTMModel` per attribute, evaluates the checkpoint of each with the best
-    validation main metric, and scores the base model from its cached logits on the same
-    segments, so that the two are comparable. The averages over attributes are printed, and
-    written to `get_seq_enh_summary_path` if all attributes of the configuration were run.
-    The summary also has every epoch's evaluation of each LSTM and, as a diagnostic, the test
-    averages with the epochs chosen on test as in the original code (`select_epoch_on_test`).
+    trains a `GeneralLSTMModel` per attribute, evaluates its best and its last checkpoint, and
+    scores the base model from its cached logits on the same segments, so that they are
+    comparable. The averages over attributes are printed, and written to
+    `get_seq_enh_summary_path` if all attributes of the configuration were run. The best
+    checkpoints are the result (`seq_enh`), and the last ones are reported next to them
+    (`seq_enh_last`). The summary also has every epoch's evaluation of each LSTM and, as a
+    diagnostic, the test averages with the epochs chosen on test as in the original code
+    (`select_epoch_on_test`).
 
     Args:
         exp: Restored base `TrainingExperiment` instance.
@@ -743,7 +829,8 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
             split: compute_base_metrics_on_segments(output_dirs, [attribute],
                                                     segment_ids)[attribute]
             for split, segment_ids in result.split_to_segment_ids.items()}
-        for split, metrics in result.split_to_metrics.items():
+        # The best and the last checkpoint are evaluated on the same segments.
+        for split, metrics in result.best.split_to_metrics.items():
             num_base_segments = attribute_to_base_metrics[attribute][split]["n"]
             if num_base_segments != metrics["n"]:
                 raise RuntimeError(
@@ -759,7 +846,9 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
                       f" {split!r}.")
 
     seq_enh_averages, not_trained = summarize_multi_attribute(
-        {a: r.split_to_metrics for a, r in attribute_to_result.items()}, configured)
+        {a: r.best.split_to_metrics for a, r in attribute_to_result.items()}, configured)
+    seq_enh_last_averages, _ = summarize_multi_attribute(
+        {a: r.last.split_to_metrics for a, r in attribute_to_result.items()}, configured)
     base_averages, _ = summarize_multi_attribute(attribute_to_base_metrics, configured)
 
     # A diagnostic, to compare with the published numbers.
@@ -793,15 +882,18 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
             ordered_attrs[a]: dict(
                 index=a,
                 lstm_options=dc.asdict(configuration.get_lstm_options(ordered_attrs[a])),
-                lstm_checkpoint=result.checkpoint_name,
-                splits={split: dict(base=attribute_to_base_metrics[a][split], seq_enh=metrics)
-                        for split, metrics in result.split_to_metrics.items()},
+                lstm_checkpoint=result.best.checkpoint_name,
+                lstm_last_checkpoint=result.last.checkpoint_name,
+                splits={split: dict(base=attribute_to_base_metrics[a][split], seq_enh=metrics,
+                                    seq_enh_last=result.last.split_to_metrics[split])
+                        for split, metrics in result.best.split_to_metrics.items()},
                 lstm_checkpoint_selected_on_test=(
                     attribute_to_test_selected[a]["checkpoint"]
                     if a in attribute_to_test_selected else None),
                 per_epoch=result.per_epoch)
             for a, result in attribute_to_result.items()},
-        averages={split: dict(base=base_averages[split], seq_enh=metrics)
+        averages={split: dict(base=base_averages[split], seq_enh=metrics,
+                              seq_enh_last=seq_enh_last_averages[split])
                   for split, metrics in seq_enh_averages.items()},
         seq_enh_epoch_selected_on_test=dict(
             description="Diagnostic, not a result: the test averages with the epoch of each"
@@ -816,6 +908,8 @@ def train_seq_enh(exp, configuration: SeqEnhConfiguration, *, output_data: str |
           f" attributes of the configuration that were trained:")
     _print_split_metrics("base model on the LSTM segments,", base_averages)
     _print_split_metrics("sequential enhancement,", seq_enh_averages)
+    _print_split_metrics("sequential enhancement with the last checkpoints,",
+                         seq_enh_last_averages)
     _print_split_metrics("diagnostic, not a result: sequential enhancement with the epoch chosen"
                          " on test as in the original code,", test_selected_averages)
     if without_per_epoch:
@@ -890,12 +984,13 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
                               feat_dtype: str = "float16", output_dir=None,
                               batch_size: int = 512, base_method_name: str | None = None,
                               other_training_datasets: T.Collection[str] | None = None,
+                              lstm_checkpoint: WhichCheckpointArg = "best",
                               dirs=None) -> dict[str, Path]:
     """Writes `irap_evaluation` prediction files of the trained sequential enhancement of a base
     checkpoint, one per split, with the attributes of the configuration.
 
-    Each attribute's LSTM is loaded from the best checkpoint of its experiment, which
-    `train_seq_enh` with the same arguments trained, and predicts the segments of
+    Each attribute's LSTM is loaded from the checkpoint `lstm_checkpoint` of its experiment,
+    which `train_seq_enh` with the same arguments trained, and predicts the segments of
     `make_seq_enh_prediction_data`. irap-eval expects predictions for every segment of the
     evaluation sets, whose context segments need no labels, so the outputs are extracted for
     `prediction_output_data`, which can keep the segments that lack a label of some attribute,
@@ -904,7 +999,8 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
     The header has the context window of `make_seq_enh_context_window`.
 
     Args:
-        exp: The restored base experiment (`run.py test ... -r best`).
+        exp: The restored base experiment (`run.py test ... -r best`, or `-r` for the last
+            checkpoint).
         configuration, output_data, output_cache_root: As for `train_seq_enh`, to find the LSTM
             experiments.
         feat_dtype: As for `train_seq_enh`, for the outputs of `prediction_output_data`.
@@ -919,6 +1015,9 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
             base runs that differ only in `--params`.
         other_training_datasets: Those of the base model (see
             `prediction_files.make_model_info_from_experiment`). The LSTMs add none.
+        lstm_checkpoint: The checkpoint of each LSTM (`get_lstm_resume`). It is in the method
+            name (`get_lstm_checkpoint_suffix`). With 'last', the LSTMs have no early-stopping
+            split.
 
     Returns:
         Split -> the path of its prediction file.
@@ -958,17 +1057,19 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
         attribute_name = ordered_attrs[attribute]
         args = make_configured_lstm_experiment_args(
             configuration, attribute, attribute_name, output_dir=training_cache_dir,
-            metadata_dir=metadata_dir, main_metrics_str=IRAP_MAIN_METRIC, resume="best",
-            tracker=None, device=device, seed=exp.training_args.seed)
+            metadata_dir=metadata_dir, main_metrics_str=IRAP_MAIN_METRIC,
+            resume=get_lstm_resume(lstm_checkpoint), tracker=None, device=device,
+            seed=exp.training_args.seed)
         lstm_exp = TrainingExperiment.from_args(args, dirs=dirs)
         if lstm_exp.trainer.eval_step.output_kind != "logits":
             raise RuntimeError(f"The LSTM of {attribute_name!r} outputs"
                                f" {lstm_exp.trainer.eval_step.output_kind}, not logits.")
-        attribute_to_lstm_checkpoint[attribute_name] = lstm_exp.cpman.best_checkpoint_path.name
+        attribute_to_lstm_checkpoint[attribute_name] = lstm_exp.cpman.loaded_checkpoint_name
         # The same for every attribute: the LSTM experiments differ only in the attribute and
         # the model.
         lstm_training_splits = tuple(get_training_data(lstm_exp.data))
-        lstm_early_stopping_splits = (lstm_exp.checkpoint_val_data_key,)
+        lstm_early_stopping_splits = ((lstm_exp.checkpoint_val_data_key,)
+                                      if lstm_exp.checkpoint_resumption == "best" else ())
         split_to_dataset = make_seq_enh_prediction_data(
             output_dir=prediction_cache_dir, attribute=attribute, splits=splits,
             context_offsets=configuration.context_offsets, metadata_dir=metadata_dir,
@@ -983,7 +1084,8 @@ def write_seq_enh_predictions(exp, configuration: SeqEnhConfiguration, *,
                 predict_seq_enh_logits(lstm_exp.trainer, dataset, batch_size=batch_size))
         print(f"Predicted {attribute_name!r} ({attribute_to_lstm_checkpoint[attribute_name]}).")
 
-    configuration_id = get_seq_enh_configuration_id(configuration, output_data)
+    configuration_id = (get_seq_enh_configuration_id(configuration, output_data)
+                        + get_lstm_checkpoint_suffix(lstm_checkpoint))
     model_info = make_seq_enh_model_info(
         make_model_info_from_experiment(
             exp, get_predicted_dataset(exp.data[split] for split in splits),

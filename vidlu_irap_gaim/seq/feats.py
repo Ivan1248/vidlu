@@ -1,5 +1,6 @@
 import dataclasses as dc
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,9 @@ PACKED_INDEX_NAME = "_packed_feats_index.json"
 # Where a logit directory records which columns belong to which attribute, so that the
 # directory describes itself rather than relying on the reader to rebuild the layout.
 ATTRIBUTE_SLICES_NAME = "attribute_slices.json"
+# Where an output directory records the attributes of the base model's heads, in order (see
+# `write_output_attributes`).
+OUTPUT_ATTRIBUTES_NAME = "attributes.json"
 
 # Logits are kept in full precision, so that metrics computed from them equal those of the
 # model's own evaluation.
@@ -269,6 +273,61 @@ def read_attribute_slices(logit_dir) -> list[tuple[int, int]]:
         return [(int(start), int(end)) for start, end in json.load(f)]
 
 
+def write_output_attributes(output_dir, attributes: Sequence[str],
+                            class_counts: Sequence[int]) -> None:
+    """Records the attributes of the base model's heads in `output_dir`, or checks the recorded
+    ones, so that the outputs describe which attribute each column is.
+
+    The file is written only if it is absent, so that processes that share an output directory
+    do not write it concurrently.
+
+    Args:
+        output_dir: The directory of the outputs (`get_segment_output_dirs`).
+        attributes: The attributes of the heads of the base model, in order: those of the data
+            that it was trained on (`info["attr_to_value_to_class_idx"]`).
+        class_counts: The number of classes of each attribute.
+
+    Raises:
+        RuntimeError: If other attributes are recorded, or if the logits have heads with other
+            numbers of classes (`ATTRIBUTE_SLICES_NAME`), e.g. of attributes in another order.
+    """
+    attributes = list(attributes)
+    logit_dir = get_segment_output_dirs(output_dir).logits
+    if (logit_dir / ATTRIBUTE_SLICES_NAME).exists():
+        head_class_counts = [end - start for start, end in read_attribute_slices(logit_dir)]
+        if head_class_counts != list(class_counts):
+            raise RuntimeError(
+                f"The logits in {logit_dir} have heads with {head_class_counts} classes, but the"
+                f" attributes {attributes} have {list(class_counts)}. The outputs were extracted"
+                f" from a model with other attributes.")
+    path = Path(output_dir) / OUTPUT_ATTRIBUTES_NAME
+    if path.exists():
+        if (recorded := json.loads(path.read_text())) != attributes:
+            raise RuntimeError(f"{path} has the attributes {recorded}, not {attributes}.")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    create_file_atomic(path, lambda f: json.dump(attributes, f), mode="w")
+
+
+def write_data_output_attributes(output_dir, dataset_info) -> None:
+    """Records the attributes of the data of the base model (`dataset_info`), which are those of
+    its heads, in `output_dir`, or checks the recorded ones (`write_output_attributes`)."""
+    write_output_attributes(output_dir, dataset_info["attr_to_value_to_class_idx"],
+                            dataset_info["class_counts"])
+
+
+def read_output_attributes(output_dir) -> list[str]:
+    """Returns the attributes of the base model's heads that `write_output_attributes` recorded
+    in `output_dir`, in order."""
+    path = Path(output_dir) / OUTPUT_ATTRIBUTES_NAME
+    if not path.exists():
+        raise RuntimeError(
+            f"{path} is missing, so the columns of the outputs cannot be assigned to attributes."
+            f" `write_output_attributes` writes it with the attributes of the base model's"
+            f" heads.")
+    return json.loads(path.read_text())
+
+
 def export_feats(exp, split: str = "train", output_dir: str = "OUTPUTS",
                  feat_dtype: str = "float16"):
     """Exports per-segment base-model outputs and targets for a dataset split.
@@ -276,7 +335,8 @@ def export_feats(exp, split: str = "train", output_dir: str = "OUTPUTS",
     Args:
         exp: Vidlu experiment instance (`e` in test run mode).
         split: Split name or prefix in `exp.data` to export.
-        output_dir: Directory whose subdirectories `get_segment_output_dirs` names.
+        output_dir: Directory whose subdirectories `get_segment_output_dirs` names. The
+            attributes of the split's data are recorded in it (`write_data_output_attributes`).
         feat_dtype: Data type of the saved features ('float16' or 'float32').
 
     Returns:
@@ -287,4 +347,5 @@ def export_feats(exp, split: str = "train", output_dir: str = "OUTPUTS",
         raise RuntimeError(f"No dataset starting with '{split}' found in experiment data.")
     result = extract_features(exp.trainer, dataset, get_segment_output_dirs(output_dir),
                               feat_dtype=feat_dtype, desc=f"Extracting outputs ({split})")
+    write_data_output_attributes(output_dir, dataset.info)
     return dict(saved_to=str(output_dir), **result)
