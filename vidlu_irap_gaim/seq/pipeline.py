@@ -60,26 +60,31 @@ def get_output_cache_root(output_cache_root, vidlu_cache_dir) -> Path:
         output_cache_root)
 
 
-def get_output_cache_dir(output_cache_root, experiment_name: str, checkpoint_name: str,
-                         output_data: str | None) -> Path:
+def get_output_cache_dir(output_cache_root, experiment_name: str, checkpoint_name: str | None,
+                         output_data: str | None, *,
+                         format_version: int = OUTPUT_CACHE_FORMAT_VERSION) -> Path:
     """Returns the output cache directory of a base checkpoint (see `make_output_cache_dir`)."""
-    key_parts = [experiment_name, checkpoint_name, output_data or "",
-                 f"format {OUTPUT_CACHE_FORMAT_VERSION}"]
+    key_parts = [experiment_name, checkpoint_name or "", output_data or "",
+                 f"format {format_version}"]
     key = hashlib.sha1("\n".join(key_parts).encode()).hexdigest()[:12]
     return Path(output_cache_root) / key
 
 
-def make_output_cache_dir(output_cache_root, experiment_name: str, checkpoint_name: str,
-                          output_data: str | None, feat_dtype: str) -> Path:
+def make_output_cache_dir(output_cache_root, experiment_name: str, checkpoint_name: str | None,
+                          output_data: str | None, feat_dtype: str, *,
+                          format_version: int = OUTPUT_CACHE_FORMAT_VERSION) -> Path:
     """Resolves and validates the output cache directory of a base checkpoint.
 
     Args:
         output_cache_root: Base cache directory path.
         experiment_name: Identifier string of the base experiment.
-        checkpoint_name: Checkpoint name string.
+        checkpoint_name: Checkpoint name string, or None for parameters that were not loaded
+            from a checkpoint of the experiment.
         output_data: Data factory string of the datasets that the outputs are extracted for,
             or None for the datasets of the base experiment.
         feat_dtype: Data type string for extracted features ('float16' or 'float32').
+        format_version: The version of the layout of the outputs, part of the key. Defaults to
+            that of the outputs of sequential enhancement.
 
     Returns:
         Path to the cache directory, which holds the outputs and
@@ -89,11 +94,11 @@ def make_output_cache_dir(output_cache_root, experiment_name: str, checkpoint_na
         RuntimeError: If existing provenance in the directory does not match arguments.
     """
     cache_dir = get_output_cache_dir(output_cache_root, experiment_name, checkpoint_name,
-                                     output_data)
+                                     output_data, format_version=format_version)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    provenance = dict(experiment=str(experiment_name), checkpoint=str(checkpoint_name),
+    provenance = dict(experiment=str(experiment_name), checkpoint=checkpoint_name,
                       output_data=output_data, feat_dtype=str(feat_dtype),
-                      format_version=OUTPUT_CACHE_FORMAT_VERSION)
+                      format_version=format_version)
     provenance_path = cache_dir / OUTPUT_CACHE_PROVENANCE_FILE_NAME
     if provenance_path.exists():
         with provenance_path.open() as f:

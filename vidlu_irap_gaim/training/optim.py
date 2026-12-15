@@ -20,8 +20,8 @@ class EncoderOptimizerMaker(OptimizerMaker):
         optimizer_f: The optimizer factory, e.g. ``partial(torch.optim.AdamW)``.
         trainable: Which backbone parameters to train. See
             :data:`~vidlu_irap_gaim.models.encoders.TRAINABILITY_MODES`:
-            ``'pool'`` is linear probing, ``'lora'`` adapter tuning, ``'all'`` full
-            fine-tuning.
+            ``'none'`` is linear probing, ``'pool'`` also trains a parametric pooling head,
+            ``'lora'`` adapter tuning, ``'all'`` full fine-tuning.
         lr: The learning rate of the backbone's topmost layer.
         weight_decay: Weight decay for the backbone parameters that take it (the encoder
             excludes norms, biases and embeddings when it knows how).

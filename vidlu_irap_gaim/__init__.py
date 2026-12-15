@@ -47,6 +47,7 @@ from .models import (
     MAEEncoder,
     MultiScaleSequenceInference,
     PixelStats,
+    PrecomputedFeatureEncoder,
     Qwen3VLVisionEncoder,
     ResNetEncoder,
     TimmViTEncoder,
@@ -77,6 +78,9 @@ from .seq import (
     with_missing_positions,
     write_seq_enh_predictions,
 )
+# Linear probe on frame features computed once
+from .frame_features import FrameFeatureDataset, extract_frame_features, make_frame_feature_data
+
 from .training import (
     DynamicBalancedRecallWeights,
     EncoderOptimizerMaker,

@@ -55,9 +55,16 @@ def get_segment_output_dirs(output_dir) -> SegmentOutputDirs:
 
 # Directories whose packed store this process has verified against the per-segment files.
 # Verifying means globbing tens of thousands of files, and the sequential-enhancement pipeline
-# opens each store once per attribute, so it is done once per directory. `extract_features`
-# drops a directory it writes to, which is the only way a store can go stale within a process.
+# opens each store once per attribute, so it is done once per directory. A function that writes
+# per-segment files, e.g. `extract_features`, drops the directory (`mark_packed_store_stale`),
+# which is the only way a store can go stale within a process.
 _verified_pack_dirs: set[Path] = set()
+
+
+def mark_packed_store_stale(feat_dir) -> None:
+    """Make the next `pack_features` of `feat_dir` verify its packed store against the
+    per-segment files. Call it before writing new per-segment files to `feat_dir`."""
+    _verified_pack_dirs.discard(Path(feat_dir).resolve())
 
 
 def pack_features(feat_dir) -> tuple[Path, Path]:
@@ -204,7 +211,7 @@ def extract_features(trainer, dataset, output_dirs: SegmentOutputDirs, *,
 
     # New per-segment files are about to be written, so an existing packed store is stale.
     for directory in directories:
-        _verified_pack_dirs.discard(directory.resolve())
+        mark_packed_store_stale(directory)
 
     trainer.model.eval()
     progress = tqdm(total=len(dataset), desc=desc, unit="seg", disable=desc is None,

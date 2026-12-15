@@ -296,17 +296,39 @@ def trainable_parameters_optimizer(optimizer_f):
 _vit_batch_size = 12
 
 
-# Linear probing: the backbone is a fixed feature extractor and only the heads and a parametric
-# pooling head (e.g. SigLIP's attention pooling) are trained. The cheapest comparison of raw
-# feature quality between backbones, and for DINOv3 the evaluated regime rather than merely the
-# cheap one (https://arxiv.org/abs/2508.10104). The LR is high because everything trained is
-# randomly initialized. DINOv3's own linear evaluation sweeps it over 1e-5..1e-1
-# (`dinov3/eval/linear.py`), so this single value is worth a sweep.
-irap_vit_linear_probe = TrainerConfig(
+# Linear probing: the backbone is a fixed feature extractor in evaluation mode, its pooling
+# included (e.g. ResNet's pretrained SPP), and only the heads are trained, with the colour jitter
+# of fine-tuning. The cheapest comparison of raw feature quality between backbones, and for
+# DINOv3 the evaluated regime rather than merely the cheap one (https://arxiv.org/abs/2508.10104).
+# The LR is high because everything trained is randomly initialized. DINOv3's own linear
+# evaluation sweeps it over 1e-5..1e-1 (`dinov3/eval/linear.py`), so this single value is worth a
+# sweep, e.g. with `optimizer_f=ot(lr=1e-2)` in the trainer string.
+_linear_probe_optimizer_f = partial(EncoderOptimizerMaker, torch.optim.AdamW, lr=1e-3,
+                                    weight_decay=1e-4)
+irap_linear_probe = TrainerConfig(
     irap_local_rec_trainer_nofreeze,
-    optimizer_f=EncoderOptimizerMaker(torch.optim.AdamW, trainable="pool",
-                                      lr=1e-3, weight_decay=1e-4),
+    optimizer_f=_linear_probe_optimizer_f(trainable="none"),
     batch_size=_vit_batch_size,
+)
+
+# As `irap_linear_probe`, but a parametric pooling head (e.g. SigLIP's attention pooling, or
+# ResNet's SPP) is trained too, and the backbone is in training mode, so that its batch
+# normalization uses the statistics of the batches and updates its running statistics. For
+# DINOv3 with `pooling='cls+avg'`, which pools without parameters, it trains the same parameters
+# as `irap_linear_probe`.
+irap_vit_linear_probe = TrainerConfig(
+    irap_linear_probe,
+    optimizer_f=_linear_probe_optimizer_f(trainable="pool"),
+)
+
+# As `irap_linear_probe`, for data whose inputs are frame features computed once without
+# augmentation, as in DINOv3's linear evaluation. Without colour jitter and image visualization,
+# which need images.
+irap_frame_feature_linear_probe = TrainerConfig(
+    irap_linear_probe,
+    jitter=None,
+    extension_fs=[ext for ext in irap_linear_probe["extension_fs"]
+                  if ext is not VisualizationExtension],
 )
 
 

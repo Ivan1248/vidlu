@@ -7,6 +7,7 @@ from .encoders import (
     AttentionBlock,
     FrameEncoder,
     PixelStats,
+    PrecomputedFeatureEncoder,
     ResNetEncoder,
     TimmViTEncoder,
     ViTEncoder,

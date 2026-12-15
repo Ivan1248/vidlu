@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.nn import init
 
-from irap_data import compute_frame_presence
+from irap_data import compute_item_presence
 
 import vidlu.modules.elements as E
 
@@ -157,7 +157,7 @@ class ImageSequenceClassifier(E.Module):
         self.missing_frame_embedding: MissingFrameEmbedding | None = None
 
     def _frames_from_input(self, x) -> torch.Tensor:
-        """Extracts the `(B, S, C, H, W)` frame tensor from a tensor, array, or 'rgb' dict."""
+        """Extracts the `(B, S, ...)` frame tensor from a tensor, array, or 'rgb' dict."""
         if isinstance(x, dict):
             if "rgb" not in x:
                 raise KeyError(f"Expected key 'rgb' in input dict, got keys: {list(x.keys())}")
@@ -176,7 +176,8 @@ class ImageSequenceClassifier(E.Module):
 
     def _encode_present_frames(
             self, rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Encodes the present frames of `(B, S, C, H, W)` frames.
+        """Encodes the present frames of `(B, S, ...)` frames, e.g. `(B, S, C, H, W)` images, or
+        `(B, S, D)` precomputed features.
 
         Returns:
             The `(P, C', h, w)` feature maps and `(P, D)` pooled features of the P present
@@ -186,15 +187,15 @@ class ImageSequenceClassifier(E.Module):
         Raises:
             ValueError: If a frame is missing without `allow_missing_frames`, an example has no
                 present frame, or a frame has NaN values but is not a missing frame (see
-                `irap_data.compute_frame_presence`).
+                `irap_data.compute_item_presence`).
         """
         # All frames are encoded in one call, folded into the batch dimension, rather than one
         # call per frame: a transformer backbone then sees B*S images per forward pass instead
         # of B, which makes a useful batch size reachable for the larger encoders.
         frames = rgb.flatten(0, 1)
         # On the CPU, so that the checks and the indices below make the host wait for the device
-        # only once, in `compute_frame_presence`.
-        is_present = compute_frame_presence(rgb)
+        # only once, in `compute_item_presence`.
+        is_present = compute_item_presence(rgb, num_item_dims=rgb.dim() - 2)
         if is_present.all():
             return *self.frame_encoder(frames), None
         if not self.allow_missing_frames:
@@ -238,7 +239,8 @@ class ImageSequenceClassifier(E.Module):
 
         Args:
             x: Input tensor of shape `(batch_size, sequence_length, C, H, W)`, or a dict
-                with an 'rgb' entry of that shape.
+                with an 'rgb' entry of that shape. A frame can have any shape that the frame
+                encoder accepts, e.g. `(D,)` for an encoder of precomputed features.
             return_features: If True, returns a tuple `(logits_tuple, pooled_features)`.
 
         Returns:

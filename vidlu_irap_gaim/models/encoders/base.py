@@ -19,10 +19,11 @@ from torch import nn
 
 #: Which parameters of a backbone are trained.
 #:
-#: - ``'none'``: nothing. The backbone is a fixed feature extractor.
+#: - ``'none'``: nothing. The backbone is a fixed feature extractor, kept in evaluation mode
+#:   (see `FrameEncoder.train`). This is the linear-probing regime.
 #: - ``'pool'``: only the pooling head (ResNet's SPP, a ViT's attention-pooling head).
-#:   Equivalent to ``'none'`` for backbones that pool without parameters (CLS token,
-#:   average pooling). This is the linear-probing regime.
+#:   Trains the same parameters as ``'none'`` for backbones that pool without parameters (CLS
+#:   token, average pooling), but in training mode.
 #: - ``'lora'``: only low-rank adapters injected into the backbone.
 #: - ``'last_blocks'``: only the last few transformer blocks, plus the output norm and
 #:   pooling head. The middle ground between probing and full fine-tuning.
@@ -129,8 +130,18 @@ class FrameEncoder(nn.Module, abc.ABC):
     def trainability(self) -> TrainabilityMode:
         return self._trainability
 
+    def train(self, mode: bool = True):
+        """Set the training mode, except with the trainability ``'none'``, which keeps the
+        encoder in evaluation mode.
+
+        A fixed feature extractor computes the features of evaluation in training too: batch
+        normalization uses and keeps its running statistics, and dropout is off.
+        """
+        return super().train(mode and self._trainability != "none")
+
     def set_trainable(self, mode: TrainabilityMode) -> None:
-        """Configures parameter trainability (`requires_grad`) according to the specified mode.
+        """Configures parameter trainability (`requires_grad`) according to the specified mode,
+        and with ``'none'`` the evaluation mode (see `train`).
 
         Args:
             mode: One of `TrainabilityMode`, which documents the modes.
@@ -154,9 +165,11 @@ class FrameEncoder(nn.Module, abc.ABC):
             for p in params:
                 p.requires_grad_(True)
         self._trainability = mode
+        if mode == "none":
+            self.train(False)
 
     def pool_parameters(self) -> list[nn.Parameter]:
-        """Parameters of the pooling head, trained in the ``'pool'`` (linear-probe) mode.
+        """Parameters of the pooling head, trained in the ``'pool'`` mode.
 
         Empty for backbones that pool without parameters (CLS token, average pooling).
         """

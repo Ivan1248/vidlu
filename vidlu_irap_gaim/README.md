@@ -130,6 +130,7 @@ vidlu_irap_gaim/
 ├── metrics.py                   # The iRAP evaluation protocol (get_irap_metrics)
 ├── peft_utils.py                # LoRA / QLoRA wiring shared by the VLM classifiers and encoders
 ├── prediction_files.py          # Writes irap_evaluation prediction files
+├── frame_features.py            # Frame features computed once, for the linear probe on them
 ├── models/                      # Neural network models and encoders
 │   ├── classification.py        # ImageSequenceClassifier
 │   ├── multiscale.py            # MultiScaleSequenceInference
@@ -142,6 +143,7 @@ vidlu_irap_gaim/
 │       ├── mae.py               # MAEEncoder, mae_vit_encoder
 │       ├── timm_vit.py          # TimmViTEncoder: SigLIP 2, SPAR, DINOv3
 │       ├── qwen_vision.py       # Qwen3VLVisionEncoder (LoRA)
+│       ├── precomputed.py       # PrecomputedFeatureEncoder: frames that are features
 │       └── attention.py         # Attention pooling
 ├── training/                    # Training infrastructure
 │   ├── configs.py               # Trainer configurations (supervised, semi-sup, pseudo-label, VLM)
@@ -296,11 +298,14 @@ Three fine-tuning regimes, one trainer config each — all backbone-agnostic, so
 
 | Trainer | Regime | Optimizer |
 |---|---|---|
-| `irap_vit_linear_probe` | backbone frozen; heads (and a parametric pooling head) only | AdamW, lr 1e-3, cosine |
+| `irap_linear_probe` | heads only, backbone frozen and in evaluation mode, its pooling included | AdamW, lr 1e-3, cosine |
+| `irap_vit_linear_probe` | heads and a parametric pooling head, backbone frozen but in training mode | AdamW, lr 1e-3, cosine |
 | `irap_vit_partial_finetune` | last `num_trainable_blocks` blocks + output norm + pooling head | AdamW, lr 1e-4, wd 0.05, `layer_decay` 0.75, heads ×10 |
 | `irap_vit_finetune_llrd` | full fine-tune, **ViT-B** | AdamW, lr 1e-4, wd 0.05, `layer_decay` 0.65, heads ×10, warmup + cosine |
 | `irap_vitl_finetune_llrd` | full fine-tune, **ViT-L** | same but `layer_decay` 0.75 |
 | `irap_vit_lora` | LoRA adapters only (needs `lora_r=` on the encoder) | AdamW, lr 1e-4, cosine, **batch 4** |
+
+**The linear probes.** `irap_linear_probe` trains only the heads, for any encoder: the backbone is a fixed feature extractor (`trainable='none'`), and `FrameEncoder` keeps it in evaluation mode, so that its batch normalization uses and keeps its running statistics. `irap_vit_linear_probe` (`trainable='pool'`) also trains the encoder's pooling parameters and leaves the backbone in training mode. For DINOv3 with `pooling='cls+avg'`, which has no pooling parameters, the two train the same parameters and give the same features, since the ViT has no batch normalization, and its dropout and drop path rates are timm's default 0. For ResNet-18 they differ: `'pool'` trains its SPP, five BN-ReLU-conv blocks pretrained on Vistas, and the batch normalization of the frozen backbone adapts to the batches. So the ResNet-18 linear probe is `irap_linear_probe`. `irap_frame_feature_linear_probe` is the probe on features computed once, see [Linear probe on frame features computed once](#linear-probe-on-frame-features-computed-once). The learning rate of the probes is a trainer-string argument, e.g. `"irap_gaim.irap_linear_probe,epoch_count=5,optimizer_f=ot(lr=1e-2)"`.
 
 All of these use `batch_size=12`, the same as the ResNet recipe, so switching backbones changes one thing rather than two. A 3-frame example is 3 backbone images, so that is 36 images per step: roughly 4 GB for a ViT-B full fine-tune and 12 GB for ViT-L, or ~6 GB with `grad_checkpointing=True` on the encoder. `irap_vit_lora` is the exception at batch 4, because its original user is the 8B Qwen3-VL tower; a timm ViT under LoRA can override it to 12.
 
@@ -384,6 +389,26 @@ DINOv3 weights are gated behind Meta's [DINOv3 licence](https://ai.meta.com/reso
 - **Resolution.** DINOv3 ViTs use RoPE and have no position-embedding table, so 288×384 is handled natively with no interpolation.
 - Register tokens: ViT-L/16 has a class token plus 4 registers; both are excluded from the spatial feature map.
 
+#### Linear probe on frame features computed once
+
+As DINOv3's linear evaluation does, the backbone computes the features of each frame once, without augmentation, and only the heads are trained on them, with the balanced loss and the metrics of the normal training. The heads, the learned features of missing frames and the optimizer are those of `irap_linear_probe` on the model with the backbone. So the two probes differ in the colour jitter, and in that the training step of `irap_linear_probe` runs the backbone under mixed precision, while the cached features are computed in float32, as in evaluation. Two steps:
+
+1. `extract_frame_features` caches the pooled features of every frame that the windows of the data read, also those of the `unlabeled_*` splits, computed by the model's frame encoder in evaluation mode. The cache directory is keyed by the experiment and its loaded checkpoint, if any, and printed and returned. The features of a frame are the same in every window, so each frame is encoded once, e.g. DINOv3's 2048-d class and mean patch token:
+
+   ```sh
+   python scripts/run.py test "d=irap_gaim.make_vietnam_data(dataset_name='iRAP-Vietnam-2026-12-13',context_window=irap_gaim.ContextWindow.optional_except_zero((0,-1,-4))); data=dict(d, val_quick=d.val)" id "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,sequence_length=3,allow_missing_frames=data.train.info.context_window.has_optional_offsets,encoder_f=partial(irap_gaim.dinov3_vit_encoder,variant='large')" irap_gaim.irap_linear_probe --metrics "irap_gaim.get_irap_metrics(data.val)" -s 0 -m "irap_gaim:extract_frame_features(e)"
+   ```
+
+2. `make_frame_feature_data` turns the iRAP datasets into datasets whose input is the `(3, D)` stack of the cached features of the frames of each window, with a missing frame (all NaN) where the window has one. An `ImageSequenceClassifier` with a `PrecomputedFeatureEncoder` reads it, and its heads and missing-frame features are trained by `irap_frame_feature_linear_probe`. The images are not loaded. Training, evaluation, checkpoints and prediction files are those of any experiment:
+
+   ```sh
+   python scripts/run.py train "d=irap_gaim.make_vietnam_data(dataset_name='iRAP-Vietnam-2026-12-13',context_window=irap_gaim.ContextWindow.optional_except_zero((0,-1,-4))); f=irap_gaim.make_frame_feature_data(d,feature_dir='<directory of step 1>'); data=dict(f, val_quick=f['val'])" id "irap_gaim.ImageSequenceClassifier,class_counts=data.train.info.class_counts,sequence_length=3,allow_missing_frames=data.train.info.context_window.has_optional_offsets,encoder_f=irap_gaim.PrecomputedFeatureEncoder" "irap_gaim.irap_frame_feature_linear_probe,epoch_count=5,optimizer_f=ot(lr=1e-3)" --metrics "irap_gaim.get_irap_metrics(data.val)" -s 0
+   ```
+
+   Prediction files: the same arguments, then `-r -m "irap_gaim.tools.inference:run(e,split='val',save_images=False,save_predictions=True,method_name=...,other_training_datasets=['LVD-1689M'])"`. `save_images=False` is needed, since the inputs are not images.
+
+The learning rate in the trainer string makes a sweep a set of experiments with their own names. One extraction serves every seed and learning rate. `make_frame_feature_data` reports the frames of its windows that the cache lacks, e.g. if its data have other splits than those of the extraction.
+
 #### SPAR
 
 [SPAR](https://github.com/naomikombol/SPAR) (*Single-Pass Any-Resolution ViT for Open-vocabulary Segmentation*, Kombol, Martinović, Šegvić & Tolias, CVPR 2026, [arXiv:2604.02252](https://arxiv.org/abs/2604.02252)) distils a finely-strided sliding-window teacher into a single-pass student, which makes the backbone much better behaved away from its native resolution — the regime here, since frames are 384×288 and the tower was pretrained at 512×512. **"ALL" means all parameters were trained** (SPAR's default unfreezes only the last two blocks), distilled on 25k SA-1B images. The architecture is unchanged, so it is a drop-in weight swap against stock SigLIP 2, which makes the two a clean A/B.
@@ -445,7 +470,7 @@ forward(frames: (B, 3, H, W) in [0, 1]) -> (feature_map: (B, C, gh, gw), pooled:
                                # widths are resolution-independent; the classifier's heads
                                # are sized from the output of its first call
 pixel_stats                    # the normalization applied, from the checkpoint
-set_trainable('none' | 'pool' | 'lora' | 'all')
+set_trainable('none' | 'pool' | 'lora' | 'all')  # 'none' keeps it in evaluation mode
 param_groups(lr=, weight_decay=, layer_decay=)
 ```
 
@@ -459,6 +484,7 @@ param_groups(lr=, weight_decay=, layer_decay=)
 | SPAR ALL SigLIP2 | `siglip2_vit_encoder(variant='base-512', spar_params_path=...)` | Manual (Google Drive) | attention pooling | Resolution-robust SigLIP 2; see [SPAR](#spar) |
 | DINOv3 ViT-L/16 | `dinov3_vit_encoder(variant='large')` | Auto-downloaded (HF, **gated**) | — (CLS ⊕ average) | 2048-d pooled; needs `HF_TOKEN` |
 | Qwen3-VL vision tower | `Qwen3VLVisionEncoder(model_id='Qwen/Qwen3-VL-8B-Instruct',lora_r=16)` | Auto-downloaded (HF) | — | LoRA only; use `irap_vit_lora`; needs `peft` |
+| Precomputed features | `PrecomputedFeatureEncoder` | – | – | Its frames are `(D,)` features computed beforehand, e.g. those of `make_frame_feature_data`, and it has no parameters |
 
 ## Metrics & dynamic weighting
 
@@ -1158,7 +1184,9 @@ The names are attributes of `vidlu_irap_gaim` (`irap_gaim` in factory strings), 
 | `make_seq_enh_data(output_dir, attribute, input_types=)` | Sequential enhancement dataset over the base model's cached per-segment outputs and targets |
 | `train_seq_enh(exp, configuration, output_data=, ...)` | Single-command sequential-enhancement pipeline (output caching, per-attribute LSTM training, scoring of the base model on the same segments, summary) |
 | `extract_seq_enh_outputs(exp, output_data=)` | The output caching step of the pipeline alone |
-| `write_seq_enh_predictions(exp, configuration, prediction_output_data=, output_data=, ...)` | `irap_evaluation` prediction files of a trained sequential enhancement |
+| `write_seq_enh_predictions(exp, configuration, prediction_output_data=, other_training_datasets=, output_data=, method_name=, ...)` | `irap_evaluation` prediction files of a trained sequential enhancement |
+| `extract_frame_features(exp, feat_dtype=)` | Caches the pooled features of every frame of the windows of the experiment's data, for the linear probe on them |
+| `make_frame_feature_data(data, feature_dir=)` | Datasets whose input is the stack of the cached features of the frames of each window (`FrameFeatureDataset`) |
 | `SeqEnhConfiguration`, `LSTMOptions`, `KACAN_CODE_SEQ_ENH`, `KACAN_CODE_41_SEQ_ENH`, `KACAN_PAPER_SEQ_ENH` | A sequential-enhancement configuration, the model of an attribute, and the configurations of Kačan et al.: their code on the 43 attributes of the paper and on its own 41, and their paper |
 | `seq.pack_features(feat_dir)` | Packs per-segment `.npy` files into one memory-mapped array and an index |
 
@@ -1188,7 +1216,9 @@ The names are attributes of `vidlu_irap_gaim` (`irap_gaim` in factory strings), 
 |--------|-------------|
 | `irap_local_rec_trainer` | Supervised trainer (2 frozen + 8 finetune epochs, color jitter, dynamic weights) |
 | `irap_local_rec_trainer_multiscale` | Supervised trainer averaging predictions over scales, in training and evaluation alike |
+| `irap_linear_probe` | Trains the heads, with the backbone frozen and in evaluation mode, its pooling included |
 | `irap_vit_linear_probe` | Frozen backbone; trains the heads and any parametric pooling head |
+| `irap_frame_feature_linear_probe` | `irap_linear_probe` for the data of `make_frame_feature_data`, without colour jitter |
 | `irap_vit_partial_finetune` | Trains the last `num_trainable_blocks` blocks, the output norm and the pooling head |
 | `irap_vit_finetune_llrd` | Full fine-tuning of a **ViT-B** backbone with layer-wise LR decay 0.65 |
 | `irap_vitl_finetune_llrd` | Full fine-tuning of a **ViT-L** backbone with layer-wise LR decay 0.75 |

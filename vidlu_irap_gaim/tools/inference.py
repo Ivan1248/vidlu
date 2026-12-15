@@ -238,13 +238,13 @@ class InferenceVisualizationCollector:
         result = state.result
 
         seg_ids = _extract_segment_ids(batch)
-        rgb_b = _extract_rgb_sequence(result.x)
+        # Only images are visualized, so that inputs of other kinds, e.g. precomputed frame
+        # features, can be predicted without images.
+        rgb_b = _extract_rgb_sequence(result.x) if self.save_images else None
         probs_list, pred_idx_list, pred_prob_list = _extract_probs(result.out, self.output_kind)
         target = getattr(result, "target", None)
 
         for i, sid in enumerate(seg_ids):
-            rgb_seq = rgb_b[i].detach().cpu()
-
             has_target = isinstance(target, torch.Tensor) and target.ndim == 2
 
             prediction_rows: list[PredictionRow] = []
@@ -287,7 +287,7 @@ class InferenceVisualizationCollector:
 
             if self.save_images:
                 out_img = make_visualization_image(
-                    rgb_seq,
+                    rgb_b[i].detach().cpu(),
                     lambda w, h: render_prediction_panel_rich(prediction_rows, width=w, height=h),
                     out_size=self.out_size, text_area_ratio=self.text_area_ratio, gap=self.gap)
                 out_img.save(self.images_dir / f"{sid}_pred.png")
