@@ -148,8 +148,16 @@ def _extract_image(sample):
     return rgb[0] if rgb.ndim == 4 else rgb
 
 
-def _get_segment_id(sample, idx):
-    return sample.get("segment_id", str(idx)) if hasattr(sample, "get") else str(idx)
+def _get_segment_id(sample) -> str:
+    """Return the segment ID of a sample, e.g. a `Record`, which names its predictions.
+
+    Raises:
+        KeyError: If the sample has no 'segment_id'.
+    """
+    if "segment_id" not in sample.keys():
+        raise KeyError(f"The sample has no 'segment_id', which names its predictions. Its keys:"
+                       f" {list(sample.keys())}.")
+    return str(sample["segment_id"])
 
 
 def resolve_batch_size(
@@ -350,6 +358,8 @@ def _session_records(
                 "pred_value": None if pred is None else pred.pred_value,
                 "valid": is_usable_prediction(pred, num_classes),
                 "response": session.response,
+                # The reasoning that preceded the parsed response, None without thinking.
+                "thinking": session.thinking,
                 "num_response_lines": num_lines,
                 "num_response_tokens": session.num_response_tokens,
                 "is_truncated": session.is_truncated,
@@ -527,8 +537,7 @@ def run_evaluation(
 
         batch_samples = [dataset[idx] for idx in batch_indices]
         batch_images = [_extract_image(s) for s in batch_samples]
-        batch_segment_ids = [_get_segment_id(s, idx)
-                             for s, idx in zip(batch_samples, batch_indices)]
+        batch_segment_ids = [_get_segment_id(s) for s in batch_samples]
 
         try:
             batch_results = predictor.predict_batch(

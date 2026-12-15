@@ -8,7 +8,7 @@ import pytest
 import torch
 from irap_data import ContextWindow
 
-from vidlu.data import Dataset
+from vidlu.data import Dataset, Record
 from vidlu_irap_gaim.tools.vlm_inference import run_evaluation, run_evaluation_on_data_entries
 from vidlu_irap_gaim.vlm.models.base import BaseVLMPredictor
 from vidlu_irap_gaim.vlm.response_scheme import make_response_scheme
@@ -51,7 +51,8 @@ def dataset_info(tmp_path):
 
 
 def _dataset(info, split="test"):
-    examples = [{"image": torch.zeros(3, 8, 8), "segment_id": f"s{i}"} for i in range(3)]
+    """`Record`s, as `VLMIrapDataset` yields."""
+    examples = [Record(image=torch.zeros(3, 8, 8), segment_id=f"s{i}") for i in range(3)]
     return Dataset(data=examples, info={**info, "split": split})
 
 
@@ -88,6 +89,39 @@ def test_the_files_record_the_dataset_and_the_predictor(tmp_path, dataset_info):
                                                     "enable_thinking": True,
                                                     "temperature": 0.5} == \
            header_model.details["configuration"]
+
+
+class _ReasoningStubPredictor(_StubPredictor):
+    """Reasons before it responds "wide" and "dirt", in the layout of Qwen3.5, whose opening
+    delimiter is in the prompt, and splits the reasoning off as a single-call backend does."""
+
+    def _generate_batch(self, pil_images, prompt, max_response_tokens):
+        raw = "The road is wide, the surface dirt.\n</think>\n\n1: wide\n2: dirt"
+        return [self.split_thinking_and_truncation(raw, False)] * len(pil_images)
+
+
+@pytest.mark.parametrize("enable_thinking", [False, True])
+def test_the_records_keep_the_reasoning_without_changing_what_is_parsed(tmp_path, dataset_info,
+                                                                       enable_thinking):
+    model_info = ie.ModelInfo(method_name="m", training_splits=(), early_stopping_splits=(),
+                              other_training_datasets=None)
+    predictor_type = _ReasoningStubPredictor if enable_thinking else _StubPredictor
+    result = run_evaluation(_dataset(dataset_info),
+                            predictor_type("stub-model", max_response_tokens=64,
+                                           enable_thinking=enable_thinking),
+                            tmp_path, model_info, **_EVALUATION_ARGS)
+
+    records = [json.loads(line) for line in
+               result.records_file.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 3 * len(ATTR_TO_VALUE_TO_CODE)
+    expected_thinking = ("The road is wide, the surface dirt.\n</think>" if enable_thinking
+                         else None)
+    assert all(r["thinking"] == expected_thinking for r in records)
+    assert all(r["response"] == "1: wide\n2: dirt" for r in records)
+    assert {(r["attr"], r["pred_value"]) for r in records} == {("width", "wide"),
+                                                               ("surface", "dirt")}
+    predictions = ie.read_predictions(tmp_path / "m.test.predictions.parquet")
+    assert predictions.probs["surface"][0].tolist() == [0, 0, 1]
 
 
 def test_data_entries_are_evaluated_by_key_prefix(tmp_path, dataset_info):
