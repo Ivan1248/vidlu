@@ -21,11 +21,12 @@ from vidlu_irap_gaim.vlm.response_scheme import (
     SparseDefaultInstruction,
     get_response_scheme_name,
     make_response_scheme,
+    target_to_class_indices,
 )
 
 DEFAULT_RESPONSE_SCHEME_NAME = "standard"
 
-# Keys VLMIrapDataset publishes on `info`, and the only channel by which the
+# Keys VLMIRAPDataset publishes on `info`, and the only channel by which the
 # prompt convention reaches the eval step, the metrics and the standalone
 # evaluation tool.  Named here, next to the code that writes them.
 INFO_RESPONSE_SCHEME = "vlm_response_scheme"
@@ -87,31 +88,35 @@ def vlm_config_from_data(data: dict) -> VLMDatasetConfig:
     return vlm_config_from_dataset(dataset)
 
 
-class VLMIrapDataset(Dataset):
+class VLMIRAPDataset(Dataset):
     """Wraps IRAPDataset to produce VLM-ready samples for Vidlu.
 
     Returns plain dicts with standard types:
     - image: (C, H, W) tensor
     - target: (A,) tensor of attribute indices
-    - prompt: str (pre-built prompt, same for all samples)
-    - response: str (formatted ground-truth response for training)
+    - prompt: str (asks for the labeled attributes of the sample)
+    - response: str (formatted ground-truth response to the prompt)
     - segment_id: str
+
+    The prompt leaves out the attributes of ``attrs_to_include`` that are unlabeled in the
+    sample. If it asked for them, the response would not answer them, and a model trained on
+    such examples learns to leave attributes out. Prompts for generation are not read from the
+    examples, since they ask for all of ``attrs_to_include``.
 
     Standard collation will:
     - Stack image tensors to (B, C, H, W)
     - Stack target tensors to (B, A)
     - Keep strings as list[str]
 
-    Tokenization happens in VLMTrainStep/VLMEvalStep where the processor
-    is available.
+    Tokenization happens in VLMTrainStep/VLMEvalStep where the processor is available.
 
-    The selected response scheme is stored in ``self.info.vlm_response_scheme``
-    so that eval steps can derive the correct parser without configuration.
+    The selected response scheme is stored in ``self.info.vlm_response_scheme`` so that eval steps
+    can derive the correct parser without configuration.
 
     Args:
         base_dataset: IRAPDataset dataset to wrap.
-        response_scheme: ResponseScheme instance that owns prompt building,
-            ground-truth formatting, and response parsing.
+        response_scheme: ResponseScheme instance that owns prompt building, ground-truth
+            formatting, and response parsing.
         attrs_to_include: List of attribute names to include.
         detail_level: Prompt detail level ("attr_desc_vals", "attr_vals", "attr", "none").
     """
@@ -140,9 +145,6 @@ class VLMIrapDataset(Dataset):
         self.detail_level = detail_level
         self.upsampling_factor = upsampling_factor
 
-        # Pre-build prompt (same for all samples - saves computation)
-        self._prompt = response_scheme.build_prompt(attrs_to_include, detail_level=detail_level)
-
     def get_example(self, idx: int) -> dict:
         sample = self.base_dataset[idx]
 
@@ -164,13 +166,17 @@ class VLMIrapDataset(Dataset):
             ).squeeze(0).to(orig_dtype)
 
         target = sample["target"]
-        response = self.response_scheme.format_ground_truth(target, self.attrs_to_include)
+        # The same list for both, since a response numbers the attributes as the prompt does.
+        labeled_attrs = list(target_to_class_indices(
+            target, self.attrs_to_include, self.response_scheme.attr_to_value_to_class_idx))
+        prompt = self.response_scheme.build_prompt(labeled_attrs, detail_level=self.detail_level)
+        response = self.response_scheme.format_ground_truth(target, labeled_attrs)
         segment_id = sample["segment_id"]
 
         return {
             "image": image,  # (C, H, W) tensor
             "target": target,  # (A,) tensor
-            "prompt": self._prompt,  # str
+            "prompt": prompt,  # str
             "response": response,  # str
             "segment_id": segment_id,  # str
         }
@@ -191,7 +197,7 @@ def make_vlm_data(
     sparse_default_instruction: SparseDefaultInstruction = "per_attribute",
     upsampling_factor: int = 1,
     **base_data_kwargs,
-) -> dict[str, VLMIrapDataset]:
+) -> dict[str, VLMIRAPDataset]:
     """Make the VLM datasets of the splits of an iRAP dataset.
 
     The datasets produce the examples of VLM fine-tuning and evaluation. Tokenization happens in
@@ -202,7 +208,8 @@ def make_vlm_data(
     The prompts and responses cover the attributes with a labeled sample in the training split
     (`irap_data.attrs.filter_labeled_attrs`, which `get_irap_metrics` also uses), so that the
     model is not prompted for attributes that cannot be scored, e.g. the BH-only attributes of
-    iRAP-Vietnam.
+    iRAP-Vietnam. The prompt and response of an example also leave out the attributes that are
+    unlabeled in it (see `VLMIRAPDataset`).
 
     Args:
         dataset_name: A key of `irap_data.IRAP_DATASET_FACTORIES`, e.g. `"iRAP-BH"` or
@@ -210,14 +217,14 @@ def make_vlm_data(
         response_scheme: A response scheme, or the name of one in
             `vlm.response_scheme.registry`, e.g. `"standard"` or `"sparse_indexed"`.
         detail_level: Prompt detail level ("attr_desc_vals", "attr_vals", "attr", "none").
-        val_quick_size: If set, add "val_quick" as the first N samples of val for
-            in-epoch quick validation. None disables it.
-        attr_to_default_class_idx: For sparse schemes, mapping of attribute name
-            -> default class index. If None and a sparse scheme is selected,
-            defaults are computed from the training split (most common class).
-        sparse_default_instruction: For sparse schemes, how to describe defaults
-            in the prompt: "per_attribute" (Default: X per attr) or "no_none_not"
-            (generic instruction for values starting with No/None/Not).
+        val_quick_size: If set, add "val_quick" as the first N samples of val for in-epoch quick
+            validation. None disables it.
+        attr_to_default_class_idx: For sparse schemes, mapping of attribute name -> default class
+            index. If None and a sparse scheme is selected, defaults are computed from the
+            training split (most common class).
+        sparse_default_instruction: For sparse schemes, how to describe defaults in the prompt:
+            "per_attribute" (Default: X per attr) or "no_none_not" (generic instruction for values
+            starting with No/None/Not).
         upsampling_factor: The factor by which the images are upsampled before the processor
             of the model.
         **base_data_kwargs: Keyword arguments of the `irap_data` factory of the dataset (see
@@ -225,7 +232,7 @@ def make_vlm_data(
             for the segments of the N-context filter of iRAP-BH, which its preset does not apply.
 
     Returns:
-        The `VLMIrapDataset` of each split of the dataset, and "val_quick" if `val_quick_size`
+        The `VLMIRAPDataset` of each split of the dataset, and "val_quick" if `val_quick_size`
         is set.
 
     Usage in run.py::
@@ -254,7 +261,7 @@ def make_vlm_data(
         )
 
     def _make_split(split_ds):
-        return VLMIrapDataset(split_ds, response_scheme, attrs_to_include, detail_level,
+        return VLMIRAPDataset(split_ds, response_scheme, attrs_to_include, detail_level,
                              upsampling_factor=upsampling_factor)
 
     result = {k: _make_split(ds) for k, ds in base_data.items()}

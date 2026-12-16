@@ -558,18 +558,16 @@ class _BaseVLMClassifier(nn.Module):
 
     def _render_chat_texts(
         self,
-        messages_full_batch: list[list[dict]],
-        messages_prompt_only_template: list[dict],
+        messages_batch: list[list[dict]],
     ) -> tuple[list[str], list[str]]:
-        """Renders full and (broadcast) prompt-only chat texts for the batch.
+        """Renders the full and the prompt-only chat text of each example.
 
-        VLMIrapDataset uses an identical prompt for every sample, so the
-        prompt-only template text is computed once and broadcast across the
-        batch (measurably faster than per-sample apply). Under
-        ``VLM_VERIFY_PROMPT_ONLY=1`` the broadcast assumption is checked.
+        Both renders get the same template kwargs so that the training prompt, the label boundary
+        and the generation prompt cannot drift apart.
 
-        Both renders get the same template kwargs so that the training prompt,
-        the label boundary and the generation prompt cannot drift apart.
+        Args:
+            messages_batch: The messages of each example, the last of them the response. The
+                prompts may differ between the examples.
         """
         processor = self._processor
         template_kwargs = self._chat_template_kwargs()
@@ -577,25 +575,14 @@ class _BaseVLMClassifier(nn.Module):
             processor.apply_chat_template(
                 m, tokenize=False, add_generation_prompt=False, **template_kwargs
             )
-            for m in messages_full_batch
+            for m in messages_batch
         ]
-        text_prompt_only = processor.apply_chat_template(
-            messages_prompt_only_template,
-            tokenize=False,
-            add_generation_prompt=True,
-            **template_kwargs,
-        )
-        texts_prompt_only = [text_prompt_only] * len(messages_full_batch)
-        if os.environ.get("VLM_VERIFY_PROMPT_ONLY") == "1":
-            per_sample = [
-                processor.apply_chat_template(
-                    m[:-1], tokenize=False, add_generation_prompt=True, **template_kwargs
-                )
-                for m in messages_full_batch
-            ]
-            assert len(set(per_sample)) == 1 and per_sample[0] == text_prompt_only, (
-                "prompt-only template output differs across samples"
+        texts_prompt_only = [
+            processor.apply_chat_template(
+                m[:-1], tokenize=False, add_generation_prompt=True, **template_kwargs
             )
+            for m in messages_batch
+        ]
         # The label boundary is derived by slicing the prompt off the front of
         # the full render, so the prefix relation has to actually hold.  It is a
         # property of the chat template, not of this code: Qwen3.5's template
@@ -603,7 +590,7 @@ class _BaseVLMClassifier(nn.Module):
         # add_generation_prompt branch and the final-assistant-message branch,
         # which is what makes it line up.  A template change that broke this
         # would otherwise silently mask the wrong tokens.
-        for text_full in texts_full:
+        for text_full, text_prompt_only in zip(texts_full, texts_prompt_only):
             if not text_full.startswith(text_prompt_only):
                 raise RuntimeError(
                     f"[{type(self).__name__}] Chat template broke the prompt-prefix "
@@ -923,9 +910,7 @@ class Qwen3VLClassifier(_BaseVLMClassifier):
             img_inputs, _ = process_vision_info(m)
             all_image_inputs.extend(img_inputs if img_inputs else [])
 
-        texts_full, texts_prompt_only = self._render_chat_texts(
-            messages_batch, messages_batch[0][:-1]
-        )
+        texts_full, texts_prompt_only = self._render_chat_texts(messages_batch)
         inputs = self._processor(
             text=texts_full,
             images=all_image_inputs if all_image_inputs else None,
@@ -1033,17 +1018,13 @@ class Gemma4VLClassifier(_BaseVLMClassifier):
         # Placeholder-only messages: the actual PIL is passed via the
         # processor's ``images=`` kwarg below.  Embedding the PIL in the
         # message would conflict with ``images=`` ("got multiple values").
-        def _placeholder_msgs(prompt: str, response: str | None = None) -> list[dict]:
+        def _placeholder_msgs(prompt: str, response: str) -> list[dict]:
             content = [{"type": "image"}, {"type": "text", "text": prompt}]
-            msgs = [{"role": "user", "content": content}]
-            if response is not None:
-                msgs.append({"role": "assistant", "content": response})
-            return msgs
+            return [{"role": "user", "content": content},
+                    {"role": "assistant", "content": response}]
 
         messages_batch = [_placeholder_msgs(prompts[i], responses[i]) for i in range(batch_size)]
-        texts_full, texts_prompt_only = self._render_chat_texts(
-            messages_batch, _placeholder_msgs(prompts[0])
-        )
+        texts_full, texts_prompt_only = self._render_chat_texts(messages_batch)
 
         # Gemma 4 processor expects images as a list-of-lists (one inner list
         # per text), not a flat list.  Flat ``[pil0, ..., pilN]`` raises

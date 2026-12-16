@@ -51,7 +51,7 @@ but speed up the Gated-DeltaNet layers considerably.  Uses
 """
 
 from .model import Qwen3VLClassifier, Gemma4VLClassifier, Qwen35Classifier
-from .dataset import VLMIrapDataset, make_vlm_data
+from .dataset import VLMIRAPDataset, make_vlm_data
 from .loading import (load_base_classifier, load_finetuned_classifier, load_model_state,
                       find_model_state_path)
 from .steps import VLMTrainStep, VLMEvalStep
@@ -65,7 +65,7 @@ __all__ = [
     "load_base_classifier",
     "load_model_state",
     "find_model_state_path",
-    "VLMIrapDataset",
+    "VLMIRAPDataset",
     "make_vlm_data",
     "VLMTrainStep",
     "VLMEvalStep",

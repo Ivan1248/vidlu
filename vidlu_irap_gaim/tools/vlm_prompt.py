@@ -52,7 +52,7 @@ Anything else is sent as a prompt about the current image."""
 
 
 def load_image(path, upsampling_factor: float = 1) -> Image.Image:
-    """Loads an image, optionally upsampling it as `VLMIrapDataset` does.
+    """Loads an image, optionally upsampling it as `VLMIRAPDataset` does.
 
     The upsampling is bilinear here as well, but PIL's and `F.interpolate`'s bilinear filters
     differ slightly, so this reproduces the training-time resolution rather than exact pixels.
@@ -212,7 +212,7 @@ def make_parser():
                         help="Minimum number of generated answer tokens (guards against an empty"
                              + " answer).")
     parser.add_argument("--upsampling-factor", type=float, default=1,
-                        help="Image upsampling factor, matching `VLMIrapDataset`.")
+                        help="Image upsampling factor, matching `VLMIRAPDataset`.")
     parser.add_argument("--device", type=str, default="cuda", help="PyTorch device.")
     parser.add_argument("--classifier-class", type=str, choices=sorted(CLASSIFIER_CLASSES),
                         default=None,

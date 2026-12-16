@@ -1,15 +1,14 @@
 """
 VLM road attribute classification by generation, with metrics.
 
-Drives any `BaseVLMPredictor` over a dataset, one *session* -- an independent
-(image, prompt) -> response exchange -- per attribute group. ``attrs_per_session``
-is the knob: ``None`` asks for every attribute in one prompt (what fine-tuning
-trains against), ``1`` gives every attribute its own prompt and its own session.
+Drives any `BaseVLMPredictor` over a dataset, one *session* -- an independent (image, prompt) ->
+response exchange -- per attribute group. ``attrs_per_session`` is the knob: ``None`` asks for
+every attribute in one prompt (as in fine-tuning), ``1`` gives every attribute its own prompt and
+its own session.
 
 Prompts and scoring come from the dataset's own ``info`` (``vlm_response_scheme``,
-``vlm_attrs_to_include``, set by ``make_vlm_data``), the same source the
-fine-tuning eval step reads, so a zero-shot run and a fine-tuned run cannot end
-up prompting or scoring differently.
+``vlm_attrs_to_include``, set by ``make_vlm_data``), the same source the fine-tuning eval step
+reads, so a zero-shot run and a fine-tuned run cannot end up prompting or scoring differently.
 
 Usage (CLI):
     # Evaluate on test split with ground truth, all attributes in one session
@@ -136,7 +135,7 @@ def _dataset_has_labels(dataset: T.Any) -> bool:
 def _extract_image(sample):
     """The image to classify, from a VLM-wrapped or a raw iRAP sample.
 
-    ``VLMIrapDataset`` already picks the center frame and yields it as ``image``;
+    ``VLMIRAPDataset`` already picks the center frame and yields it as ``image``;
     a raw sample still carries the whole ``rgb`` sequence.
     """
     if hasattr(sample, "keys"):

@@ -51,7 +51,7 @@ def dataset_info(tmp_path):
 
 
 def _dataset(info, split="test"):
-    """`Record`s, as `VLMIrapDataset` yields."""
+    """`Record`s, as `VLMIRAPDataset` yields."""
     examples = [Record(image=torch.zeros(3, 8, 8), segment_id=f"s{i}") for i in range(3)]
     return Dataset(data=examples, info={**info, "split": split})
 

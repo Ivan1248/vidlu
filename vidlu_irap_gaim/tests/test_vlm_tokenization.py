@@ -120,12 +120,19 @@ def test_labels_mask_prompt_and_padding():
 def test_thinking_disabled_gives_clean_response():
     """With enable_thinking=False the supervised span is exactly the response."""
     model = _StubClassifier(_StubProcessor(), enable_thinking=False)
-    texts_full, texts_prompt_only = model._render_chat_texts(
-        [_messages("p", "the response")], _messages("p")
-    )
+    texts_full, texts_prompt_only = model._render_chat_texts([_messages("p", "the response")])
     response = texts_full[0][len(texts_prompt_only[0]):]
     assert response == " the response <|im_end|>"
     assert "</think>" not in response
+
+
+def test_prompts_may_differ_within_a_batch():
+    """Examples with different labeled attributes have different prompts."""
+    model = _StubClassifier(_StubProcessor(), enable_thinking=False)
+    texts_full, texts_prompt_only = model._render_chat_texts(
+        [_messages("a long prompt", "r1"), _messages("short", "r2")])
+    assert [full[len(prompt_only):] for full, prompt_only in zip(texts_full, texts_prompt_only)] \
+        == [" r1 <|im_end|>", " r2 <|im_end|>"]
 
 
 def test_thinking_enabled_leaks_close_tag_into_response():
@@ -136,9 +143,7 @@ def test_thinking_enabled_leaks_close_tag_into_response():
     closing tag and eval output starts with it.
     """
     model = _StubClassifier(_StubProcessor(), enable_thinking=True)
-    texts_full, texts_prompt_only = model._render_chat_texts(
-        [_messages("p", "the response")], _messages("p")
-    )
+    texts_full, texts_prompt_only = model._render_chat_texts([_messages("p", "the response")])
     response = texts_full[0][len(texts_prompt_only[0]):]
     assert "</think>" in response
 
@@ -155,23 +160,20 @@ def test_enable_thinking_none_omits_the_kwarg():
                 messages, tokenize, add_generation_prompt, **kwargs)
 
     _StubClassifier(_Recording(), enable_thinking=None)._render_chat_texts(
-        [_messages("p", "the response")], _messages("p"))
+        [_messages("p", "the response")])
     assert "enable_thinking" not in seen
 
     _StubClassifier(_Recording(), enable_thinking=False)._render_chat_texts(
-        [_messages("p", "the response")], _messages("p"))
+        [_messages("p", "the response")])
     assert seen["enable_thinking"] is False
 
 
 def test_non_thinking_template_unaffected_by_kwarg():
     """Qwen3-VL-Instruct's template has no think branch, so the kwarg is a no-op."""
     plain = _StubProcessor(thinking_capable=False)
-    without = _StubClassifier(plain)._render_chat_texts(
-        [_messages("p", "the response")], _messages("p")
-    )
+    without = _StubClassifier(plain)._render_chat_texts([_messages("p", "the response")])
     with_kwarg = _StubClassifier(plain, enable_thinking=False)._render_chat_texts(
-        [_messages("p", "the response")], _messages("p")
-    )
+        [_messages("p", "the response")])
     assert without == with_kwarg
     assert without[0][0][len(without[1][0]):] == " the response <|im_end|>"
 
@@ -191,7 +193,7 @@ class _DivergingProcessor(_StubProcessor):
 def test_prefix_violation_raises():
     model = _StubClassifier(_DivergingProcessor())
     with pytest.raises(RuntimeError, match="prompt-prefix assumption"):
-        model._render_chat_texts([_messages("p", "r")], _messages("p"))
+        model._render_chat_texts([_messages("p", "r")])
 
 
 # ----- Qwen3.5 configuration --------------------------------------------------

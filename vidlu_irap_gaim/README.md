@@ -182,7 +182,7 @@ vidlu_irap_gaim/
 │   ├── attribute_prompts.yaml   # YAML prompt configuration
 │   └── finetuning/              # LoRA fine-tuning pipeline
 │       ├── model.py             # Qwen3VLClassifier / Qwen35Classifier / Gemma4VLClassifier (LoRA wrappers)
-│       ├── dataset.py           # VLMIrapDataset, make_vlm_data
+│       ├── dataset.py           # VLMIRAPDataset, make_vlm_data
 │       ├── loading.py           # load_finetuned_classifier (a checkpoint without an experiment)
 │       ├── predictor.py         # VLMClassifierPredictor, run_eval, run_full_eval, run_zero_shot_eval
 │       └── steps.py             # VLMTrainStep, VLMEvalStep
@@ -767,7 +767,7 @@ A *session* is one independent (image, prompt) -> response exchange. `attrs_per_
 | `1` | asks about one attribute | one per attribute |
 | `n` | asks about `n` attributes | `ceil(A / n)` |
 
-Fine-tuning always trains against `None` (`VLMIrapDataset` builds one prompt covering every attribute), so evaluating with `1` deliberately puts a fine-tuned model off its training distribution — that is the effect being measured, and `tools/compare_session_modes.py` reports the format-error rates that separate it from a genuine change in classification skill.
+Fine-tuning always trains with all labeled attributes in one prompt, so it corresponds to `None`. `VLMIRAPDataset` leaves the attributes that are unlabeled in a segment out of its prompt, because a model trained on responses that don't answer the whole prompt learns to leave attributes out. Evaluation asks for every attribute, labeled or not. Evaluating with `1` deliberately puts a fine-tuned model off its training distribution — that is the effect being measured, and `tools/compare_session_modes.py` reports the format-error rates that separate it from a genuine change in classification skill.
 
 Two things adapt to the session size rather than being fixed:
 

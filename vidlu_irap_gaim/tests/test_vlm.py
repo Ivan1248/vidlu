@@ -962,12 +962,12 @@ class TestSparseIndexedResponseScheme:
 
 
 class TestVLMDatasetSchemeInfo:
-    """Tests that VLMIrapDataset stores scheme metadata accessible to eval steps."""
+    """Tests that VLMIRAPDataset stores scheme metadata accessible to eval steps."""
 
     def test_dataset_info_contains_response_scheme(self):
-        """VLMIrapDataset must expose vlm_response_scheme on info."""
+        """VLMIRAPDataset must expose vlm_response_scheme on info."""
         from unittest.mock import MagicMock
-        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIrapDataset
+        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIRAPDataset
         from vidlu_irap_gaim.vlm.response_scheme import StandardResponseScheme
 
         scheme = StandardResponseScheme(SAMPLE_ATTR_METADATA)
@@ -978,7 +978,7 @@ class TestVLMDatasetSchemeInfo:
         mock_ds.__len__ = MagicMock(return_value=5)
 
         attrs = list(SAMPLE_ATTR_METADATA.keys())
-        dataset = VLMIrapDataset(mock_ds, scheme, attrs)
+        dataset = VLMIRAPDataset(mock_ds, scheme, attrs)
 
         assert hasattr(dataset.info, "vlm_response_scheme")
         assert dataset.info.vlm_response_scheme is scheme
@@ -987,7 +987,7 @@ class TestVLMDatasetSchemeInfo:
     def test_dataset_info_propagates_base_info_fields(self):
         """Augmented info must still contain original base info fields."""
         from unittest.mock import MagicMock
-        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIrapDataset
+        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIRAPDataset
         from vidlu_irap_gaim.vlm.response_scheme import StandardResponseScheme
 
         scheme = StandardResponseScheme(SAMPLE_ATTR_METADATA)
@@ -998,7 +998,7 @@ class TestVLMDatasetSchemeInfo:
         mock_ds.__len__ = MagicMock(return_value=5)
 
         attrs = list(SAMPLE_ATTR_METADATA.keys())
-        dataset = VLMIrapDataset(mock_ds, scheme, attrs)
+        dataset = VLMIRAPDataset(mock_ds, scheme, attrs)
 
         assert dataset.info.problem == "multi_attribute_classification"
         assert dataset.info.some_field == "hello"
@@ -1008,14 +1008,14 @@ class TestVLMDatasetSchemeInfo:
         """Published so evaluation cannot silently prompt at a different verbosity
         than the model was fine-tuned against."""
         from unittest.mock import MagicMock
-        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIrapDataset
+        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIRAPDataset
         from vidlu_irap_gaim.vlm.response_scheme import StandardResponseScheme
 
         mock_ds = MagicMock()
         mock_ds.info = None
         mock_ds.__len__ = MagicMock(return_value=5)
 
-        dataset = VLMIrapDataset(mock_ds, StandardResponseScheme(SAMPLE_ATTR_METADATA),
+        dataset = VLMIRAPDataset(mock_ds, StandardResponseScheme(SAMPLE_ATTR_METADATA),
                                  list(SAMPLE_ATTR_METADATA), detail_level="attr_vals")
 
         assert dataset.info.vlm_detail_level == "attr_vals"
@@ -1026,7 +1026,7 @@ class TestVLMDatasetSchemeInfo:
         and every other deferred entry."""
         from unittest.mock import MagicMock
         from irap_data import Lazy, LazyDict
-        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIrapDataset
+        from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIRAPDataset
         from vidlu_irap_gaim.vlm.response_scheme import StandardResponseScheme
 
         num_evaluations = 0
@@ -1041,7 +1041,7 @@ class TestVLMDatasetSchemeInfo:
                                 pixel_stats=Lazy(expensive))
         mock_ds.__len__ = MagicMock(return_value=5)
 
-        dataset = VLMIrapDataset(mock_ds, StandardResponseScheme(SAMPLE_ATTR_METADATA),
+        dataset = VLMIRAPDataset(mock_ds, StandardResponseScheme(SAMPLE_ATTR_METADATA),
                                  list(SAMPLE_ATTR_METADATA))
 
         assert num_evaluations == 0
@@ -1049,6 +1049,37 @@ class TestVLMDatasetSchemeInfo:
         # Still readable, and only then computed.
         assert dataset.info.pixel_stats == "computed"
         assert num_evaluations == 1
+
+
+@pytest.mark.parametrize("scheme_name", sorted(EXPECTED_SCHEME_NAMES))
+def test_examples_ask_only_for_the_labeled_attributes(scheme_name):
+    """The response answers everything that the prompt asks for, with the prompt's numbering.
+    Otherwise the model learns to leave attributes out."""
+    from unittest.mock import MagicMock
+    from irap_data import IGNORE_LABEL_INDEX
+    from vidlu_irap_gaim.vlm.finetuning.dataset import VLMIRAPDataset
+
+    attrs = list(SAMPLE_ATTR_METADATA)
+    labeled_attrs = [attrs[0], attrs[2]]
+    scheme = make_response_scheme(
+        scheme_name, SAMPLE_ATTR_METADATA,
+        attr_to_default_class_idx={attr: 0 for attr in attrs})
+    mock_ds = MagicMock()
+    mock_ds.info = None
+    mock_ds.__len__ = MagicMock(return_value=1)
+    mock_ds.__getitem__ = MagicMock(return_value=dict(
+        rgb=torch.zeros(3, 4, 4), target=torch.tensor([1, IGNORE_LABEL_INDEX, 3]),
+        segment_id="s"))
+    dataset = VLMIRAPDataset(mock_ds, scheme, attrs)
+
+    example = dataset.get_example(0)
+
+    assert example["prompt"] == scheme.build_prompt(labeled_attrs)
+    assert "Land use - driver-side" not in example["prompt"].split("RESPONSE FORMAT")[0]
+    predictions = scheme.parse_response(example["response"], labeled_attrs)
+    assert {a: p.pred_idx for a, p in predictions.items()} == dict(zip(labeled_attrs, [1, 3]))
+    # Evaluation reads the attributes from `info` and still asks for all of them.
+    assert dataset.info.vlm_attrs_to_include == attrs
 
 
 class TestVLMDatasetConfig:

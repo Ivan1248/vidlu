@@ -28,15 +28,13 @@ def attribute_sessions(
 ) -> list[list[str]]:
     """Splits the attributes into the groups that each get their own session.
 
-    A *session* is one independent (image, prompt) -> response exchange. This is
-    the single knob the per-attribute evaluation turns: ``None`` asks for every
-    attribute in one prompt (what fine-tuning trains against), ``1`` gives each
-    attribute its own prompt and its own session.
+    A *session* is one independent (image, prompt) -> response exchange. This is the single knob
+    the per-attribute evaluation turns: ``None`` asks for every attribute in one prompt (as in
+    fine-tuning), ``1`` gives each attribute its own prompt and its own session.
 
     Args:
         attrs_to_include: Ordered attribute names to classify.
-        attrs_per_session: Maximum attributes per session, or None for all of
-            them in one.
+        attrs_per_session: Maximum attributes per session, or None for all of them in one.
 
     Returns:
         A list of attribute groups covering ``attrs_to_include`` in order.

@@ -136,7 +136,7 @@ def sidebar_controls(defaults: argparse.Namespace) -> dict:
         help="Guards against an empty answer.")
     upsampling_factor = st.sidebar.number_input(
         "Image upsampling factor", min_value=0.25, max_value=4.0, value=1.0, step=0.25,
-        help="Matches the `upsampling_factor` of `VLMIrapDataset`.")
+        help="Matches the `upsampling_factor` of `VLMIRAPDataset`.")
     return dict(checkpoint=checkpoint, which=which, model_id=model_id,
                 is_fine_tuned=source == FINE_TUNED,
                 max_response_tokens=None if no_response_limit else int(max_response_tokens),

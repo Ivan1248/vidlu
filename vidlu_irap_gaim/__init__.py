@@ -105,7 +105,7 @@ from .vlm.finetuning import (
     Qwen35Classifier,
     VLMClassifierPredictor,
     VLMEvalStep,
-    VLMIrapDataset,
+    VLMIRAPDataset,
     VLMTrainStep,
     load_base_classifier,
     load_finetuned_classifier,

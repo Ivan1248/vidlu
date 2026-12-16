@@ -209,6 +209,34 @@ def test_explicit_budget_overrides_the_derived_one():
     assert not hasattr(scheme, "budget_args"), "scheme should not be consulted"
 
 
+def test_generation_asks_for_all_attributes(monkeypatch):
+    """The prompt of an example leaves out its unlabeled attributes. It is used for the loss,
+    but generation must not depend on which attributes are labeled."""
+    from types import SimpleNamespace
+
+    class _PromptScheme(_BudgetScheme):
+        def build_prompt(self, attrs_to_include, *, detail_level):
+            return f"{detail_level}: {', '.join(attrs_to_include)}"
+
+    class _Model(_StubModel):
+        def tokenize_batch(self, images, prompts, responses, targets):
+            self.loss_prompts = list(prompts)
+            return {"target": targets}
+
+        def forward(self):
+            return SimpleNamespace(loss=self.p.sum())
+
+    monkeypatch.delenv("VLM_SKIP_GENERATIVE_EVAL", raising=False)
+    model = _Model()
+    batch = dict(image=torch.zeros(2, 3, 4, 4), prompt=["asks A", "asks A, B"],
+                 response=["r", "r"], target=torch.zeros(2, 2, dtype=torch.long))
+
+    _step_with(_PromptScheme())(SimpleNamespace(model=model), batch)
+
+    assert model.loss_prompts == ["asks A", "asks A, B"]
+    assert model.last_prompts == ["attr_desc_vals: A, B"] * 2
+
+
 def test_out_and_target_still_metric_shaped():
     """Adding fields must not disturb what the metrics read."""
     result = _run(["a", "b"])

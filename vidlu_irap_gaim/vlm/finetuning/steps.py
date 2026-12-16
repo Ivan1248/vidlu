@@ -221,12 +221,15 @@ class VLMEvalStep:
 
     Backend-agnostic: delegates both tokenization and generation to the model.
 
+    The loss is that of the example's response to the example's prompt, which asks only for the
+    labeled attributes. Generation asks for all attributes, as the evaluation after training does.
+
     The step result carries ``responses`` / ``thinking_texts`` / ``is_truncated_per_row`` /
     ``response_errors`` so the decoded text can be inspected without wrapping
-    ``generate_for_eval``.  ``EpochLoop`` deletes ``state.result`` right after
-    the ``iter_completed`` handlers return, so it has to be read from within an
-    evaluation iteration, e.g. ``any(state.result.is_truncated_per_row)`` to check whether
-    any response in the batch overran its response budget.
+    ``generate_for_eval``.  ``EpochLoop`` deletes ``state.result`` right after the
+    ``iter_completed`` handlers return, so it has to be read from within an evaluation iteration,
+    e.g. ``any(state.result.is_truncated_per_row)`` to check whether any response in the batch
+    overran its response budget.
     """
 
     # `out` holds one-hot pseudo-logits of the parsed responses
@@ -316,10 +319,12 @@ class VLMEvalStep:
                 is_truncated_per_row=None,
                 response_errors=None,
             )
+        prompt = self._response_scheme.build_prompt(
+            self._attrs_to_include, detail_level=self._dataset_config.detail_level)
         gen_result = _generate_and_parse_batch(
             model=model,
             images=batch["image"],
-            prompts=batch["prompt"],
+            prompts=[prompt] * len(batch["image"]),
             targets=batch["target"],
             response_scheme=self._response_scheme,
             attrs_to_include=self._attrs_to_include,
